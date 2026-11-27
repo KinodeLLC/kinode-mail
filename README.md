@@ -2,6 +2,10 @@
 
 Self-hosted webmail for an existing IMAP and SMTP service. It includes an inbox that updates automatically, a themed message reader, attachments, signatures, multiple mailbox sessions, and sign-in with a passkey or hardware security key.
 
+![A fictional team's inbox with a message open in the dark reading pane](docs/screenshots/inbox.png)
+
+The screenshots use a local demo installation with fictional accounts and messages.
+
 ## Install
 
 Install Node.js 22.19 or later with npm. On Windows, Linux, or macOS, clone this repository and run the installer from the checkout.
@@ -27,6 +31,8 @@ Setup runs in the local terminal. It asks for the listen address, web port, publ
 
 Open the public origin to sign in to a mailbox. Open `/admin` and sign in with the local administrator account to change the endpoints, site name, PNG logo, theme, accent, public source link, bind address, or port. Restart the webmail process after saving. Mailboxes, aliases, passwords, and delivery rules are managed with your mail provider.
 
+![Administration settings for a demo installation using its own mail servers](docs/screenshots/administration.png)
+
 | Setting | Example | Use |
 | --- | --- | --- |
 | Listen address and port | `127.0.0.1`, `8080` | Binds only the local interface by default |
@@ -46,6 +52,8 @@ Run webmail as a dedicated operating-system account under your service manager w
 State defaults to `data/` in the installed application directory. To store it elsewhere, set `MAIL_DATA_DIR` to an absolute path for both setup and the running process. Restrict filesystem permissions to the service account. Back up the complete data directory, including the generated encryption key. Stop the service before restoring it. Upgrades can be installed to a new directory and started with the existing `MAIL_DATA_DIR`.
 
 ## Mail behavior
+
+![A draft message in the demo mailbox with recipients, subject, and formatting controls](docs/screenshots/compose.png)
 
 - The active mailbox list checks for new mail every 15 seconds while visible and when the tab regains focus. It preserves the open message and selection.
 - Message backgrounds follow the reading pane. External HTTPS images load by default. Opening a message can contact its sender's image host. The message's **Hide images** control disables those requests for that view.
