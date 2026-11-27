@@ -1,0 +1,28 @@
+{
+  "name": "kinode-mail",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "node server.js",
+    "setup": "node setup.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@simplewebauthn/browser": "^14.0.0",
+    "@simplewebauthn/server": "^14.1.0",
+    "express": "^5.1.0",
+    "helmet": "^8.1.0",
+    "imapflow": "^1.1.1",
+    "mailparser": "^3.7.4",
+    "multer": "^2.5.0",
+    "nodemailer": "^10.6.1",
+    "sanitize-html": "^2.17.0"
+  },
+  "description": "Self-hosted webmail for IMAP and SMTP servers",
+  "license": "AGPL-3.0-only",
+  "repository": "https://github.com/KinodeLLC/kinode-mail",
+  "engines": {
+    "node": ">=22.19.0"
+  }
+}

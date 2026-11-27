@@ -1,0 +1,711 @@
+import express from 'express';
+import helmet from 'helmet';
+import { ImapFlow } from 'imapflow';
+import { simpleParser } from 'mailparser';
+import sanitizeHtml from 'sanitize-html';
+import nodemailer from 'nodemailer';
+import MailComposer from 'nodemailer/lib/mail-composer/index.js';
+import multer from 'multer';
+import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
+import { loadPasskeyRecord, protectPassword, relyingParty, removePasskeyRecord, savePasskeyRecord, unprotectPassword } from './passkeys.js';
+import { createHash, randomBytes } from 'node:crypto';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { installAdmin } from './admin.js';
+import { dataDir, readConfig, transportSettings } from './config.js';
+import { folderClient } from './folders.js';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+
+const app = express();
+const here = path.dirname(fileURLToPath(import.meta.url));
+const config = await readConfig();
+const sessions = new Map();
+const failed = new Map();
+const SESSION_MS = 30 * 60 * 1000;
+const addressRe = /^[a-z0-9][a-z0-9._+-]{0,63}@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024, files: 3, fields: 20, fieldSize: 100000, parts: 24 } }).array('attachments', 3);
+const mailboxSettingsDir = path.join(dataDir, 'mailbox-settings');
+
+app.set('trust proxy', 'loopback');
+app.disable('x-powered-by');
+app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], scriptSrc: ["'self'"], imgSrc: ["'self'", 'data:'], frameSrc: ["'self'"], objectSrc: ["'none'"], frameAncestors: ["'none'"] } } }));
+app.use(express.urlencoded({ extended: false, limit: '32kb' }));
+app.use(express.json({ limit: '256kb' }));
+app.use('/app.css', express.static(path.join(here, 'public', 'app.css'), { maxAge: 0 }));
+app.use('/composer.css', express.static(path.join(here, 'public', 'composer.css'), { maxAge: 0 }));
+app.use('/composer.js', express.static(path.join(here, 'public', 'composer.js'), { maxAge: 0 }));
+app.use('/preferences.css', express.static(path.join(here, 'public', 'preferences.css'), { maxAge: 0 }));
+app.use('/preferences.js', express.static(path.join(here, 'public', 'preferences.js'), { maxAge: 0 }));
+app.use('/ribbon.css', express.static(path.join(here, 'public', 'ribbon.css'), { maxAge: 0 }));
+app.use('/ribbon.js', express.static(path.join(here, 'public', 'ribbon.js'), { maxAge: 0 }));
+app.use('/accounts.css', express.static(path.join(here, 'public', 'accounts.css'), { maxAge: 0 }));
+app.use('/accounts.js', express.static(path.join(here, 'public', 'accounts.js'), { maxAge: 0 }));
+app.use('/mail-list.css', express.static(path.join(here, 'public', 'mail-list.css'), { maxAge: 0 }));
+app.use('/mail-list.js', express.static(path.join(here, 'public', 'mail-list.js'), { maxAge: 0 }));
+app.use('/login.css', express.static(path.join(here, 'public', 'login.css'), { maxAge: 0 }));
+app.use('/login.js', express.static(path.join(here, 'public', 'login.js'), { maxAge: 0 }));
+app.use('/passkey-settings.js', express.static(path.join(here, 'public', 'passkey-settings.js'), { maxAge: 0 }));
+app.get('/webauthn-browser.js', (req, res) => res.sendFile(path.join(here, 'node_modules', '@simplewebauthn', 'browser', 'dist', 'bundle', 'index.umd.min.js')));
+function esc(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
+function url(value) { return encodeURIComponent(value); }
+function random() { return randomBytes(32).toString('base64url'); }
+function mailboxSettingsPath(address) { return path.join(mailboxSettingsDir, createHash('sha256').update(address.toLowerCase()).digest('hex') + '.json'); }
+async function loadMailboxSettings(address) { try { const data = JSON.parse(await readFile(mailboxSettingsPath(address), 'utf8')); return { signature: String(data.signature || '').slice(0, 2000) }; } catch { return { signature: '' }; } }
+async function saveMailboxSettings(address, settings) { await mkdir(mailboxSettingsDir, { recursive: true }); await writeFile(mailboxSettingsPath(address), JSON.stringify(settings), { mode: 0o600 }); }
+function cookie(req, name) { return (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(`${name}=`))?.slice(name.length + 1); }
+function getSession(req, res) {
+  let id = cookie(req, 'kmsmail');
+  if (req.path === '/mail/list-updates') {
+    const current = sessions.get(id);
+    return current && current.expires > Date.now() ? current : {};
+  }
+  let session = sessions.get(id);
+  if (!session || session.expires < Date.now()) {
+    if (id) sessions.delete(id);
+    id = random(); session = { csrf: random(), expires: Date.now() + SESSION_MS };
+    sessions.set(id, session);
+  }
+  session.expires = Date.now() + SESSION_MS;
+  res.setHeader('Set-Cookie', `kmsmail=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1800${config.origin.startsWith('https:') ? '; Secure' : ''}`);
+  return session;
+}
+function csrfInput(req) { return `<input type="hidden" name="csrf" value="${esc(req.session.csrf)}">`; }
+function layout(req, title, body, message = '') {
+  const nav = `<a href="/">Home</a>${req.session.mail ? '<a href="/mail">Webmail</a>' : ''}${req.session.admin ? '<a href="/admin">Admin</a>' : ''}`;
+  const notice = message ? `<p class="${message.startsWith('Error:') ? 'error' : 'success'}">${esc(message)}</p>` : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(title)} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/brand.css"></head><body class="page-body"><header class="site-header"><a class="brand" href="/"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><nav>${nav}<a href="/source">Source code</a></nav></header><main class="page-main"><h1>${esc(title)}</h1>${notice}${body}</main></body></html>`;
+}
+function sendPage(req, res, title, body, message, status = 200) { res.status(status).type('html').send(layout(req, title, body, message)); }
+function checkCsrf(req, res, next) {
+  if (!req.body?.csrf || req.body.csrf !== req.session.csrf) return sendPage(req, res, 'Request denied', '<p>Refresh the page and try again.</p>', '', 403);
+  next();
+}
+function checkJsonCsrf(req, res, next) {
+  if (!req.body?.csrf || req.body.csrf !== req.session.csrf) return res.status(403).json({ error: 'Session expired. Refresh the page and try again.' });
+  next();
+}
+function requireAdmin(req, res, next) { if (!req.session.admin) return res.redirect('/admin/login'); next(); }
+function requireMail(req, res, next) { if (!req.session.mail) return res.redirect('/mail/login'); next(); }
+function requireMailJson(req, res, next) { if (!req.session.mail) return res.status(401).json({ error: 'Session expired. Log in again.' }); next(); }
+function loginLimit(req, res, next) {
+  const key = req.ip;
+  const state = failed.get(key);
+  if (state && state.until > Date.now() && state.count >= 8) return sendPage(req, res, 'Too many attempts', '<p>Try again in 15 minutes.</p>', '', 429);
+  next();
+}
+function loginLimitJson(req, res, next) {
+  const state = failed.get(req.ip);
+  if (state && state.until > Date.now() && state.count >= 8) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+  next();
+}
+function countFail(req) { const key = req.ip; const prev = failed.get(key); failed.set(key, { count: prev && prev.until > Date.now() ? prev.count + 1 : 1, until: Date.now() + 15 * 60 * 1000 }); }
+function clearFail(req) { failed.delete(req.ip); }
+
+function imap(mail) {
+  const client = new ImapFlow({ ...transportSettings(config, 'imap'), auth: { user: mail.address, pass: mail.password }, logger: false, socketTimeout: 15000 });
+  client.on('error', () => {});
+  return client;
+}
+async function withImap(mail, fn) {
+  const client = imap(mail);
+  await client.connect();
+  try { if (fn) return await fn(await folderClient(client)); }
+  finally { await client.logout().catch(() => {}); }
+}
+function validAddress(v) { return addressRe.test(v) && v.length <= 254; }
+function loginPage(req, title, address = '', message = '') {
+  const alert = message ? `<p class="login-error" role="alert">${esc(message)}</p>` : '';
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0d1117"><link rel="icon" href="/site-logo"><title>${esc(title)} · ${esc(config.name)}</title><link rel="stylesheet" href="/login.css?v=20261126-passkeys1"><script src="/webauthn-browser.js" defer></script><script src="/login.js?v=20261126-passkeys1" defer></script><link rel="stylesheet" href="/brand.css"></head><body><div class="login-shell"><aside class="login-brand"><a class="login-brand-link" href="/"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><div class="login-brand-story"><img class="login-mark" src="/site-logo" alt=""><h2>Your mail.<br>Your server.</h2><p>Read and send mail for the addresses on your mail server.</p></div><p class="login-brand-foot">${esc(config.name)}</p></aside><main class="login-main"><div class="login-main-inner"><h1>${esc(title)}</h1><p class="login-intro">Use your full email address to continue.</p>${alert}<form class="login-form" method="post" action="/mail/login">${csrfInput(req)}<div><label for="mail-address">Email address</label><input id="mail-address" type="email" name="address" value="${esc(address)}" autocomplete="username" placeholder="you@example.com" required></div><div><div class="login-password-head"><label for="mail-password">Password</label><button type="button" data-toggle-password aria-label="Show password">Show</button></div><input id="mail-password" type="password" name="password" autocomplete="current-password" required></div><button class="login-primary" type="submit">Log in</button></form><div class="login-divider">or</div><button class="login-passkey" type="button" data-passkey-login><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="4"/><path d="M12 12h9m-3 0v3m-3-3v2"/></svg>Use a passkey or security key</button><p class="login-hint">First time using a key? Log in with your password, then add one in Settings.</p><p class="login-status" data-login-status aria-live="polite"></p><a class="login-return" href="/admin">Administration</a><a class="login-return" href="/source">Source code</a></div></main></div></body></html>`;
+}
+function sendLoginPage(req, res, title, address = '', message = '', status = 200) { res.status(status).type('html').send(loginPage(req, title, address, message)); }
+
+app.use((req, res, next) => { req.session = getSession(req, res); res.setHeader('Cache-Control', 'no-store'); next(); });
+app.get('/health', (req, res) => res.json({ ok: true }));
+app.get('/', (req, res) => res.redirect('/mail/login'));
+installAdmin(app, { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage });
+app.get('/mail/login', (req, res) => req.session.mail && req.query.add !== '1' ? res.redirect('/mail') : sendLoginPage(req, res, req.session.mail ? 'Add a mailbox' : 'Sign in to your mailbox', String(req.query.address || '').slice(0, 254)));
+function finishMailLogin(req, address, password) {
+  req.session.mailAccounts ||= {};
+  if (!req.session.mailAccounts[address] && Object.keys(req.session.mailAccounts).length >= 10) delete req.session.mailAccounts[Object.keys(req.session.mailAccounts)[0]];
+  req.session.mailAccounts[address] = { address, password };
+  req.session.mail = req.session.mailAccounts[address];
+  clearFail(req);
+}
+app.post('/mail/login', checkCsrf, loginLimit, async (req, res) => {
+  const address = String(req.body.address || '').trim().toLowerCase(), password = String(req.body.password || '');
+  if (!validAddress(address) || !password) return sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Check the email address and password, then try again.', 401);
+  try {
+    await withImap({ address, password });
+    finishMailLogin(req, address, password);
+    try {
+      const record = await loadPasskeyRecord(address);
+      if (record.credentials.length) { record.secret = await protectPassword(address, password); await savePasskeyRecord(address, record); }
+    } catch { console.error('Could not refresh passkey mailbox access'); }
+    res.redirect('/mail');
+  }
+  catch { countFail(req); sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Check the email address and password, then try again.', 401); }
+});
+app.get('/mail/passkeys', requireMailJson, async (req, res) => {
+  const record = await loadPasskeyRecord(req.session.mail.address);
+  res.json({ credentials: record.credentials.map(({ id, name, rpID, createdAt }) => ({ id, name, rpID, createdAt })) });
+});
+app.post('/mail/passkeys/register/options', requireMailJson, checkJsonCsrf, loginLimitJson, async (req, res) => {
+  const rp = relyingParty(req);
+  if (!rp) return res.status(400).json({ error: 'Use the configured public origin to add a passkey.' });
+  const address = req.session.mail.address;
+  const password = String(req.body.password || '');
+  if (!password || password.length > 1024) return res.status(400).json({ error: 'Enter your mailbox password to add a key.' });
+  try { await withImap({ address, password }); }
+  catch { countFail(req); return res.status(401).json({ error: 'The mailbox password was incorrect.' }); }
+  req.session.mail.password = password;
+  const record = await loadPasskeyRecord(address);
+  if (record.credentials.length >= 10) return res.status(400).json({ error: 'This mailbox already has 10 passkeys or security keys.' });
+  const kind = req.body.kind === 'securityKey' ? 'securityKey' : 'passkey';
+  const options = await generateRegistrationOptions({
+    rpName: config.name, rpID: rp.rpID,
+    userID: createHash('sha256').update(address).digest(), userName: address, userDisplayName: address,
+    attestationType: 'none',
+    excludeCredentials: record.credentials.filter(key => key.rpID === rp.rpID).map(key => ({ id: key.id, transports: key.transports })),
+    authenticatorSelection: { residentKey: 'preferred', userVerification: 'required' },
+    preferredAuthenticatorType: kind === 'securityKey' ? 'securityKey' : 'localDevice',
+  });
+  req.session.passkeyRegistration = { address, kind, ...rp, challenge: options.challenge, expires: Date.now() + 5 * 60 * 1000 };
+  res.json(options);
+});
+app.post('/mail/passkeys/register/verify', requireMailJson, checkJsonCsrf, async (req, res) => {
+  const pending = req.session.passkeyRegistration;
+  delete req.session.passkeyRegistration;
+  if (!pending || pending.expires < Date.now() || pending.address !== req.session.mail.address) return res.status(400).json({ error: 'Passkey setup expired. Try again.' });
+  const rp = relyingParty(req);
+  if (!rp || rp.rpID !== pending.rpID) return res.status(400).json({ error: 'Passkey setup must finish on the same mail address.' });
+  try {
+    const result = await verifyRegistrationResponse({ response: req.body.response, expectedChallenge: pending.challenge, expectedOrigin: pending.origin, expectedRPID: pending.rpID, requireUserVerification: true });
+    if (!result.verified || !result.registrationInfo) throw new Error('Registration was not verified');
+    const { credential } = result.registrationInfo;
+    const record = await loadPasskeyRecord(pending.address);
+    if (record.credentials.some(key => key.id === credential.id)) return res.status(409).json({ error: 'This key is already registered.' });
+    record.credentials.push({ id: credential.id, name: pending.kind === 'securityKey' ? 'Security key' : 'Passkey', rpID: pending.rpID, publicKey: Buffer.from(credential.publicKey).toString('base64url'), counter: credential.counter, transports: credential.transports || [], createdAt: new Date().toISOString() });
+    record.secret = await protectPassword(pending.address, req.session.mail.password);
+    await savePasskeyRecord(pending.address, record);
+    res.json({ ok: true });
+  } catch { countFail(req); res.status(400).json({ error: 'Could not verify this passkey or security key. Try again.' }); }
+});
+app.post('/mail/passkeys/auth/options', checkJsonCsrf, loginLimitJson, async (req, res) => {
+  const rp = relyingParty(req);
+  const address = String(req.body.address || '').trim().toLowerCase();
+  if (!rp || !validAddress(address)) return res.status(400).json({ error: 'Enter a valid mailbox address.' });
+  const record = await loadPasskeyRecord(address);
+  const keys = record.credentials.filter(key => key.rpID === rp.rpID);
+  if (!keys.length || !record.secret) return res.status(400).json({ error: 'No passkey is ready for this mailbox on this mail address. Log in with your password first.' });
+  const options = await generateAuthenticationOptions({ rpID: rp.rpID, allowCredentials: keys.map(key => ({ id: key.id, transports: key.transports })), userVerification: 'required' });
+  req.session.passkeyAuthentication = { address, ...rp, challenge: options.challenge, expires: Date.now() + 5 * 60 * 1000 };
+  res.json(options);
+});
+app.post('/mail/passkeys/auth/verify', checkJsonCsrf, loginLimitJson, async (req, res) => {
+  const pending = req.session.passkeyAuthentication;
+  delete req.session.passkeyAuthentication;
+  if (!pending || pending.expires < Date.now()) return res.status(400).json({ error: 'Passkey sign-in expired. Try again.' });
+  const rp = relyingParty(req);
+  if (!rp || rp.rpID !== pending.rpID) return res.status(400).json({ error: 'Finish signing in on the same mail address.' });
+  try {
+    const record = await loadPasskeyRecord(pending.address);
+    const key = record.credentials.find(item => item.id === req.body.response?.id && item.rpID === pending.rpID);
+    if (!key || !record.secret) throw new Error('Passkey unavailable');
+    const result = await verifyAuthenticationResponse({ response: req.body.response, expectedChallenge: pending.challenge, expectedOrigin: pending.origin, expectedRPID: pending.rpID, credential: { id: key.id, publicKey: Buffer.from(key.publicKey, 'base64url'), counter: key.counter, transports: key.transports }, requireUserVerification: true });
+    if (!result.verified) throw new Error('Passkey not verified');
+    key.counter = result.authenticationInfo.newCounter;
+    await savePasskeyRecord(pending.address, record);
+    const password = await unprotectPassword(pending.address, record.secret);
+    try { await withImap({ address: pending.address, password }); }
+    catch { return res.status(401).json({ error: 'The mailbox password changed. Log in with your password to restore passkey access.' }); }
+    finishMailLogin(req, pending.address, password);
+    res.json({ ok: true });
+  } catch { countFail(req); res.status(401).json({ error: 'Could not verify this passkey or security key.' }); }
+});
+app.post('/mail/passkeys/remove', requireMailJson, checkJsonCsrf, async (req, res) => {
+  const id = String(req.body.id || '');
+  const address = req.session.mail.address;
+  const record = await loadPasskeyRecord(address);
+  const remaining = record.credentials.filter(key => key.id !== id);
+  if (remaining.length === record.credentials.length) return res.status(404).json({ error: 'Passkey not found.' });
+  if (remaining.length) { record.credentials = remaining; await savePasskeyRecord(address, record); }
+  else await removePasskeyRecord(address);
+  res.json({ ok: true });
+});
+app.post('/mail/switch', requireMail, checkCsrf, (req, res) => {
+  const address = String(req.body.address || '').trim().toLowerCase();
+  const account = req.session.mailAccounts?.[address];
+  if (!validAddress(address) || !account) return res.redirect('/mail');
+  req.session.mail = account;
+  res.redirect('/mail');
+});
+app.post('/mail/logout', checkCsrf, (req, res) => {
+  if (req.session.mail) delete req.session.mailAccounts?.[req.session.mail.address];
+  req.session.mail = Object.values(req.session.mailAccounts || {})[0];
+  if (!req.session.mail) delete req.session.mail;
+  res.redirect(req.session.mail ? '/mail' : '/mail/login');
+});
+app.post('/mail/logout-all', checkCsrf, (req, res) => {
+  delete req.session.mail;
+  delete req.session.mailAccounts;
+  res.redirect('/mail/login');
+});
+const paths = {
+  search: '<circle cx="11" cy="11" r="7"/><path d="m16 16 5 5"/>',
+  compose: '<path d="M12 5H5a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7"/><path d="m16 4 4 4-9 9-4 1 1-4 8-10Z"/>',
+  inbox: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 13h5l2 3h4l2-3h5"/>',
+  sent: '<path d="m22 2-7 20-4-9-9-4Z"/><path d="M22 2 11 13"/>',
+  folder: '<path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/>',
+  trash: '<path d="M3 6h18M8 6V4h8v2m3 0-1 15H6L5 6"/><path d="M10 10v7m4-7v7"/>',
+  refresh: '<path d="M20 11a8 8 0 1 0-2 6"/><path d="M20 4v7h-7"/>',
+  reply: '<path d="m9 10-6 5 6 5"/><path d="M3 15h10a7 7 0 0 1 7 7"/>',
+  arrow: '<path d="m15 18-6-6 6-6"/>',
+  attach: '<path d="m8 12 6-6a4 4 0 0 1 6 6l-8 8a6 6 0 0 1-9-9l8-8"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3m0 14v3M2 12h3m14 0h3M5 5l2 2m10 10 2 2M19 5l-2 2M7 17l-2 2"/>'
+  ,archive: '<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v11h14V9m-10 4h6"/>'
+  ,shield: '<path d="M12 2 4 5v6c0 5 3 8 8 11 5-3 8-6 8-11V5l-8-3Z"/><path d="M12 8v5m0 3h.01"/>'
+  ,ban: '<circle cx="12" cy="12" r="9"/><path d="M5.6 18.4 18.4 5.6"/>'
+  ,forward: '<path d="m15 4 7 7-7 7v-4H8a6 6 0 0 0-6 6v-5a8 8 0 0 1 8-8h5V4Z"/>'
+  ,move: '<path d="M3 6a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/><path d="m10 13 2 2 3-4"/>'
+  ,flag: '<path d="M5 22V3m0 1h14l-3 5 3 5H5"/>'
+  ,clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v6l4 2"/>'
+  ,print: '<path d="M6 9V3h12v6M6 18H4V9h16v9h-2M6 15h12v6H6z"/>'
+  ,undo: '<path d="M8 8 3 12l5 4"/><path d="M3 12h10a7 7 0 0 1 0 14"/>'
+  ,check: '<path d="m4 12 5 5L20 6"/>'
+  ,tag: '<path d="M3 11V4h8l10 10-7 7L3 11Z"/><circle cx="8" cy="8" r="1"/>'
+  ,sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M19 5l-1.5 1.5m-11 11L5 19"/>'
+  ,pane: '<rect x="2" y="3" width="20" height="18" rx="2"/><path d="M9 3v18"/>'
+  ,density: '<path d="M4 5h16M4 10h16M4 15h16M4 20h16"/>'
+  ,zoom: '<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M10 7v6m-3-3h6"/>'
+  ,users: '<circle cx="8" cy="8" r="3"/><circle cx="17" cy="9" r="2"/><path d="M2 20v-2a6 6 0 0 1 12 0v2m2-6a5 5 0 0 1 6 5v1"/>'
+  ,menu: '<path d="M3 6h18M3 12h18M3 18h18"/>'
+  ,apps: '<path d="M4 4h3v3H4zM10.5 4h3v3h-3zM17 4h3v3h-3zM4 10.5h3v3H4zM10.5 10.5h3v3h-3zM17 10.5h3v3h-3zM4 17h3v3H4zM10.5 17h3v3h-3zM17 17h3v3h-3z"/>'
+  ,star: '<path d="m12 2 3.1 6.3 7 .9-5.1 5 1.2 7-6.2-3.3-6.2 3.3 1.2-7-5.1-5 7-.9L12 2Z"/>'
+};
+function icon(name, size = 18) { return `<svg class="icon" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths[name] || paths.folder}</svg>`; }
+function folderName(name) { const n = name.toLowerCase(); return n === 'inbox' ? 'Inbox' : n === 'sent' ? 'Sent' : n === 'trash' || n === 'deleted items' ? 'Trash' : n === 'junk' ? 'Spam' : name; }
+function folderIcon(name) { const n = name.toLowerCase(); return n === 'inbox' ? 'inbox' : n === 'sent' ? 'sent' : n === 'drafts' ? 'compose' : n === 'trash' ? 'trash' : n === 'starred' ? 'star' : n === 'archive' ? 'archive' : 'folder'; }
+function dateGroup(date) { const d = new Date(date), today = new Date(); if (d.toDateString() === today.toDateString()) return 'Today'; const yesterday = new Date(today); yesterday.setDate(today.getDate() - 1); if (d.toDateString() === yesterday.toDateString()) return 'Yesterday'; return d.toLocaleDateString(undefined, { month: 'long', day: 'numeric' }); }
+function shortDate(date) { const d = new Date(date); return d.toDateString() === new Date().toDateString() ? d.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' }) : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }); }
+async function ensureFolders(client) {
+  const folders = await client.list();
+  const missing = ['Sent', 'Drafts', 'Trash', 'Junk', 'Archive'].filter(name => !folders.some(f => f.path.toLowerCase() === name.toLowerCase()));
+  if (!missing.length) return folders;
+  for (const name of missing) {
+    try { await client.mailboxCreate(name); }
+    catch (error) {
+      if (!(await client.list()).some(f => f.path.toLowerCase() === name.toLowerCase())) throw error;
+    }
+  }
+  return client.list();
+}
+async function folderData(mail, folder) {
+  return withImap(mail, async client => {
+    const folders = await ensureFolders(client);
+    const virtual = folder === 'Starred' || folder === 'All Mail';
+    if (!virtual && !folders.some(f => f.path.toLowerCase() === folder.toLowerCase())) throw new Error('Folder not found');
+    const unread = {};
+    for (const entry of folders) {
+      try { unread[entry.path.toLowerCase()] = (await client.status(entry.path, { unseen: true })).unseen || 0; }
+      catch { unread[entry.path.toLowerCase()] = 0; }
+    }
+    if (virtual) {
+      const messages = [];
+      let count = 0;
+      for (const entry of folders.filter(item => !['junk', 'trash'].includes(item.path.toLowerCase()) && (folder === 'Starred' || item.path.toLowerCase() !== 'drafts'))) {
+        const lock = await client.getMailboxLock(entry.path, { readOnly: true });
+        try {
+          if (folder === 'Starred') {
+            const ids = await client.search({ flagged: true }, { uid: true });
+            count += ids.length;
+            if (ids.length) messages.push(...(await client.fetchAll(ids.slice(-75).join(','), { uid: true, envelope: true, flags: true, internalDate: true }, { uid: true })).map(message => ({ ...message, sourceFolder: entry.path })));
+          } else {
+            const exists = client.mailbox.exists;
+            count += exists;
+            if (exists) messages.push(...(await client.fetchAll(`${Math.max(1, exists - 74)}:*`, { uid: true, envelope: true, flags: true, internalDate: true })).map(message => ({ ...message, sourceFolder: entry.path })));
+          }
+        } finally { lock.release(); }
+      }
+      messages.sort((a, b) => new Date(b.internalDate || 0) - new Date(a.internalDate || 0));
+      return { folders, count, unread, messages: messages.slice(0, 75) };
+    }
+    const lock = await client.getMailboxLock(folder, { readOnly: true });
+    try {
+      const count = client.mailbox.exists;
+      const messages = count ? await client.fetchAll(`${Math.max(1, count - 74)}:*`, { uid: true, envelope: true, flags: true, internalDate: true }) : [];
+      return { folders, count, unread, messages: messages.reverse() };
+    } finally { lock.release(); }
+  });
+}
+function cleanComposeHtml(html) {
+  return sanitizeHtml(String(html || ''), {
+    allowedTags: ['p', 'div', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'ul', 'ol', 'li', 'blockquote', 'a', 'span'],
+    allowedAttributes: { a: ['href'] },
+    allowedSchemes: ['https', 'http', 'mailto']
+  });
+}
+function composeView(req, folder, compose) {
+  const existing = (compose.attachments || []).map((a, i) => `<label class="compose-file"><input type="checkbox" name="keepAttachment" value="${i}" checked><span>${icon('attach', 16)} ${esc(a.filename || `Attachment ${i + 1}`)}</span><small>${Math.ceil(a.size / 1024)} KB</small></label>`).join('');
+  return `<div class="reader-top compose-header"><div><p class="reader-kicker">${compose.draftUid ? 'Saved draft' : 'New message'}</p><h2>${compose.draftUid ? 'Edit draft' : 'Compose'}</h2></div></div>
+    <form class="compose-form" method="post" action="/mail/send" enctype="multipart/form-data" data-composer>${csrfInput(req)}<input type="hidden" name="draftUid" value="${esc(compose.draftUid || '')}"><input type="hidden" name="forwardFolder" value="${esc(compose.forwardFolder || '')}"><input type="hidden" name="forwardUid" value="${esc(compose.forwardUid || '')}"><input type="hidden" name="bodyText"><input type="hidden" name="bodyHtml">
+      <div class="compose-actions compose-actions-top"><button class="primary-action" type="submit">${icon('sent', 17)} Send</button><button class="tool-button" type="submit" formaction="/mail/draft">Save draft</button>${compose.draftUid ? `<button class="tool-button danger-tool" type="submit" formaction="/mail/draft/discard">Discard draft</button>` : `<a class="tool-button" href="/mail?folder=${url(folder)}">Discard</a>`}</div>
+      <div class="compose-line"><span>From</span><strong>${esc(req.session.mail.address)}</strong></div>
+      <label class="compose-line"><span>To</span><input name="to" type="text" autocomplete="off" value="${esc(compose.to || '')}" placeholder="name@example.com"></label>
+      <label class="compose-line"><span>Cc</span><input name="cc" type="text" autocomplete="off" value="${esc(compose.cc || '')}" placeholder="Add carbon copy recipients"></label>
+      <label class="compose-line"><span>Bcc</span><input name="bcc" type="text" autocomplete="off" value="${esc(compose.bcc || '')}" placeholder="Add private recipients"></label>
+      <label class="compose-line"><span>Subject</span><input name="subject" value="${esc(compose.subject || '')}" maxlength="300" placeholder="Add a subject"></label>
+      <div class="format-toolbar" role="toolbar" aria-label="Message formatting"><button type="button" data-format="bold" title="Bold"><b>B</b></button><button type="button" data-format="italic" title="Italic"><i>I</i></button><button type="button" data-format="underline" title="Underline"><u>U</u></button><span class="format-divider"></span><button type="button" data-format="insertUnorderedList" title="Bullet list">≡</button><button type="button" data-format="insertOrderedList" title="Numbered list">1.</button><button type="button" data-format="createLink" title="Insert link">Link</button><button type="button" data-format="formatBlock" data-value="blockquote" title="Quote">❞</button><span class="format-divider"></span><label class="attach-button">${icon('attach', 16)} Attach files<input type="file" name="attachments" multiple></label><small>Up to 3 files, 4 MB each</small></div>
+      <div class="compose-editor" contenteditable="true" role="textbox" aria-label="Message body" data-placeholder="Write your message here…">${cleanComposeHtml(compose.html || (compose.text ? `<p>${esc(compose.text).replace(/\n/g, '<br>')}</p>` : ''))}</div>
+      <div class="compose-files" aria-live="polite">${existing}</div><div class="compose-actions compose-actions-bottom"><button class="primary-action" type="submit">${icon('sent', 17)} Send message</button><button class="tool-button" type="submit" formaction="/mail/draft">Save draft</button></div>
+    </form>`;
+}
+function messageControls(req, folder, data, selected) {
+  const uid = selected.uid;
+  const flagged = selected.mail._flags?.has('\\Flagged');
+  const destinations = data.folders.filter(f => f.path.toLowerCase() !== folder.toLowerCase()).map(f => `<option value="${esc(f.path)}">${esc(folderName(f.path))}</option>`).join('');
+  return `<form class="message-tools" method="post" action="/mail/action">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><input type="hidden" name="uid" value="${uid}">
+    ${folder.toLowerCase() === 'trash' || folder.toLowerCase() === 'junk' ? '<button name="action" value="inbox">Move to Inbox</button>' : '<button name="action" value="archive">Archive</button><button name="action" value="junk">Junk</button>'}
+    <button name="action" value="unread">Mark unread</button><button name="action" value="${flagged ? 'unflag' : 'flag'}">${flagged ? 'Remove flag' : 'Flag'}</button>
+    <label>Move to <select name="target">${destinations}</select></label><button name="action" value="move">Move</button></form>`;
+}
+function ribbonChrome(req, folder, data, selected) {
+  const uid = selected?.uid;
+  const canRespond = Boolean(selected && folder.toLowerCase() !== 'drafts');
+  const disabled = (label, glyph, reason = 'Select a message first') => `<button class="ribbon-command" type="button" disabled title="${esc(reason)}">${icon(glyph, 24)}<span>${esc(label)}</span></button>`;
+  const link = (label, glyph, href) => `<a class="ribbon-command" href="${href}">${icon(glyph, 24)}<span>${esc(label)}</span></a>`;
+  const command = (label, glyph, action, endpoint = '/mail/action') => {
+    if (!selected) return disabled(label, glyph);
+    return `<form method="post" action="${endpoint}">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><input type="hidden" name="uid" value="${uid}"><button class="ribbon-command" ${endpoint === '/mail/action' ? `name="action" value="${esc(action)}"` : ''}>${icon(glyph, 24)}<span>${esc(label)}</span></button></form>`;
+  };
+  const group = (name, items, extraClass = '') => `<section class="ribbon-group ${extraClass}" aria-label="${esc(name)}"><div class="ribbon-items">${items}</div><div class="ribbon-caption">${esc(name)}</div></section>`;
+  const moveOptions = data.folders.filter(entry => entry.path.toLowerCase() !== folder.toLowerCase()).map(entry => `<option value="${esc(entry.path)}">${esc(folderName(entry.path))}</option>`).join('');
+  const move = selected ? `<form class="ribbon-move" method="post" action="/mail/action">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><input type="hidden" name="uid" value="${uid}"><button class="ribbon-command" name="action" value="move">${icon('move', 24)}<span>Move</span></button><select name="target" aria-label="Move to folder">${moveOptions}</select></form>` : disabled('Move', 'move');
+  const flagged = selected?.mail._flags?.has('\\Flagged');
+  const quickSteps = selected ? `<details class="ribbon-quick"><summary>${icon('check', 23)}<span>Quick steps</span></summary><form method="post" action="/mail/action">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><input type="hidden" name="uid" value="${uid}"><button name="action" value="archive">Archive message</button><button name="action" value="junk">Move to Junk</button><button name="action" value="unread">Mark unread</button><button name="action" value="flag">Flag message</button></form></details>` : disabled('Quick steps', 'check');
+  const markAll = `<form method="post" action="/mail/mark-all-read">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><button class="ribbon-command">${icon('check', 24)}<span>Mark all<br>as read</span></button></form>`;
+  const home = [
+    group('New', link('New mail', 'compose', '/mail/compose'), 'ribbon-new'),
+    group('Delete', disabled('Ignore', 'ban', 'Conversation actions are not available') + disabled('Block', 'shield', 'Sender blocking is not available') + command('Delete', 'trash', '', '/mail/delete') + command('Archive', 'archive', 'archive')),
+    group('Report', command('Junk', 'ban', 'junk') + disabled('Phishing', 'shield', 'Phishing reporting is not configured')),
+    group('Respond', (canRespond ? link('Reply', 'reply', `/mail/compose?mode=reply&folder=${url(folder)}&uid=${uid}`) : disabled('Reply', 'reply')) + (canRespond ? link('Reply all', 'reply', `/mail/compose?mode=replyall&folder=${url(folder)}&uid=${uid}`) : disabled('Reply all', 'reply')) + (canRespond ? link('Forward', 'forward', `/mail/compose?mode=forward&folder=${url(folder)}&uid=${uid}`) : disabled('Forward', 'forward')) + disabled('Meeting', 'users', 'Calendar is not available')),
+    group('Move', disabled('Sweep', 'archive', 'Sweep rules are not available') + move + disabled('Rules', 'folder', 'Mailbox rules are not configured')),
+    group('Quick steps', quickSteps),
+    group('Tags', markAll + disabled('Categorize', 'tag', 'Categories are not available') + command(flagged ? 'Unflag' : 'Flag', 'flag', flagged ? 'unflag' : 'flag') + disabled('Snooze', 'clock', 'Snooze is not available') + disabled('Policy', 'shield', 'Retention policies require an organization service')),
+    group('Print', selected ? `<button class="ribbon-command" type="button" data-print-message>${icon('print', 24)}<span>Print</span></button>` : disabled('Print', 'print')),
+    group('Apps', disabled('More apps', 'apps', 'No additional apps are connected') + disabled('Groups', 'users', 'Groups require an organization service')),
+    group('Undo', disabled('Undo', 'undo', 'Undo is not available'))
+  ].join('');
+  const view = [
+    group('Settings', link('View settings', 'settings', '/mail/settings')),
+    group('Messages', disabled('Conversations', 'inbox', 'Conversation grouping is not available') + disabled('Message preview', 'density', 'Body previews are not available') + disabled('Expand', 'zoom', 'Conversation grouping is not available') + `<button class="ribbon-command" type="button" data-view-action="zoom" title="Increase the mail view size">${icon('zoom', 24)}<span>Zoom</span></button>`),
+    group('Layout', `<button class="ribbon-command" type="button" data-view-action="light" title="Toggle the light reading pane">${icon('sun', 24)}<span>Light pane</span></button>` + link('Sync', 'refresh', `/mail?folder=${url(folder)}`) + `<button class="ribbon-command" type="button" data-view-action="ribbon">${icon('menu', 24)}<span>Ribbon</span></button>` + `<button class="ribbon-command" type="button" data-view-action="folderPane">${icon('pane', 24)}<span>Folder pane</span></button>` + `<button class="ribbon-command" type="button" data-view-action="readingPane">${icon('pane', 24)}<span>Reading pane</span></button>` + disabled('My day', 'clock', 'Calendar is not available') + `<button class="ribbon-command" type="button" data-view-action="density">${icon('density', 24)}<span>Density</span></button>`),
+    group('Reader', disabled('Immersive reader', 'inbox', 'Immersive reader is not available'))
+  ].join('');
+  const fileMenu = `<details class="ribbon-file"><summary>File</summary><div><a href="/mail/settings">Settings</a><a href="/admin/login">Administration</a><form method="post" action="/mail/logout">${csrfInput(req)}<button>Sign out</button></form></div></details>`;
+  return `<div class="mail-tabs"><button type="button" class="ribbon-pane-toggle" data-view-action="folderPane" aria-label="Toggle folder pane">${icon('menu', 17)}</button>${fileMenu}<button type="button" data-ribbon-tab="home" class="active">Home</button><button type="button" data-ribbon-tab="view">View</button><a href="/mail/help">Help</a></div><div class="mail-ribbon"><div class="mail-ribbon-panel" data-ribbon-panel="home">${home}</div><div class="mail-ribbon-panel" data-ribbon-panel="view" hidden>${view}</div></div>`;
+}
+function settingsPanel(req, folder, settings) {
+  return `<div class="settings-backdrop"><section class="settings-panel" aria-labelledby="settings-title"><div class="settings-head"><h1 id="settings-title">Settings</h1><a href="/mail?folder=${url(folder)}" aria-label="Close settings">×</a></div><div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections"><a href="#appearance">Appearance</a><a href="#message-list">Message list</a><a href="#reading-pane">Reading pane</a><a href="#signature">Signature</a><a href="#passkeys">Passkeys</a></nav><div class="settings-content"><section id="appearance"><h2>Appearance</h2><p>Choose how webmail looks in this browser.</p><fieldset><legend>Contrast</legend><label><input type="radio" name="contrast" value="standard" data-preference checked> Standard dark</label><label><input type="radio" name="contrast" value="high" data-preference> High contrast</label></fieldset></section><section id="message-list"><h2>Message list</h2><p>Control how much space each email takes.</p><fieldset><legend>Density</legend><label><input type="radio" name="density" value="comfortable" data-preference checked> Comfortable</label><label><input type="radio" name="density" value="compact" data-preference> Compact</label></fieldset></section><section id="reading-pane"><h2>Reading pane</h2><p>Choose where a message opens when you select it.</p><fieldset><legend>Layout</legend><label><input type="radio" name="readingPane" value="right" data-preference checked> On the right</label><label><input type="radio" name="readingPane" value="full" data-preference> Full width</label></fieldset></section><section id="signature"><h2>Signature</h2><p>Added to new messages, replies, and forwards from this address on every device.</p><form method="post" action="/mail/settings/signature">${csrfInput(req)}<label class="signature-label" for="signature-text">Your signature</label><textarea id="signature-text" name="signature" maxlength="2000" rows="6" placeholder="Name, role, and contact information">${esc(settings.signature)}</textarea><button class="primary-action" type="submit">Save signature</button></form></section><section id="passkeys"><h2>Passkeys and security keys</h2><p>Sign in without typing your mailbox password. For passkey sign-in, this server keeps a Windows-protected copy of your mailbox password. Keys work on the mail hostname where you add them.</p><label class="passkey-password-label" for="passkey-password">Confirm mailbox password</label><input id="passkey-password" type="password" autocomplete="current-password" placeholder="Mailbox password"><div class="passkey-actions"><button type="button" data-add-passkey="passkey">Add a passkey</button><button type="button" data-add-passkey="securityKey">Add a security key</button></div><p class="passkey-feedback" data-passkey-feedback aria-live="polite"></p><div class="passkey-list" data-passkey-list></div></section><p class="settings-save-note">View choices save on this device. Your signature saves with this mailbox.</p></div></div></section></div>`;
+}
+function accountSwitcher(req) {
+  const current = req.session.mail.address;
+  const otherAccounts = Object.values(req.session.mailAccounts || {}).filter(account => account.address !== current);
+  const signedIn = otherAccounts.map(account => `<form method="post" action="/mail/switch" data-session-address="${esc(account.address)}">${csrfInput(req)}<input type="hidden" name="address" value="${esc(account.address)}"><button class="account-row" type="submit"><span class="account-avatar small">${esc(account.address[0].toUpperCase())}</span><span><strong>${esc(account.address)}</strong><small>Switch to this mailbox</small></span></button></form>`).join('');
+  return `<div class="top-account"><a class="top-settings" href="/mail/settings" title="View settings" aria-label="View settings">${icon('settings', 18)}</a><details class="account-switcher"><summary title="Switch mailbox" aria-label="Open account menu"><span class="account-avatar small">${esc(current[0].toUpperCase())}</span></summary><div class="account-popover"><div class="account-popover-head"><strong>Mailboxes</strong><button type="button" data-close-account aria-label="Close account menu">×</button></div><div class="account-current"><span class="account-avatar">${esc(current[0].toUpperCase())}</span><span><strong>${esc(current)}</strong><small>Current mailbox</small></span></div><div class="account-list" data-signed-in-accounts>${signedIn ? `<div class="account-list-title">Signed in</div>${signedIn}` : ''}</div><div class="account-list" data-remembered-accounts></div><a class="account-action" href="/mail/login?add=1"><span class="account-action-icon">+</span>Add another account</a><form method="post" action="/mail/logout">${csrfInput(req)}<button class="account-action" type="submit">Sign out of this mailbox</button></form><form method="post" action="/mail/logout-all">${csrfInput(req)}<button class="account-action" type="submit">Sign out of all accounts</button></form></div></details></div>`;
+}
+function listSnapshot(req, folder, data, query, selectedUid) {
+  const messages = query ? data.messages.filter(m => `${m.envelope?.subject || ''} ${addressText(m.envelope?.from)}`.toLowerCase().includes(query.toLowerCase())) : data.messages;
+  const list = [];
+  let group = '';
+  for (const m of messages) {
+    const nextGroup = dateGroup(m.internalDate || Date.now());
+    if (nextGroup !== group) { list.push(`<div class="date-group">${esc(nextGroup)}</div>`); group = nextGroup; }
+    const from = m.envelope?.from?.[0] || {};
+    const sender = from.name || from.address || 'Unknown sender';
+    const initials = sender.trim().slice(0, 2).toUpperCase();
+    const hue = [...sender].reduce((n, c) => n + c.charCodeAt(0), 0) % 360;
+    const sourceFolder = m.sourceFolder || folder;
+    const flagged = m.flags?.has('\\Flagged');
+    list.push(`<div class="message-item"><input class="message-select" type="checkbox" name="item" value="${esc(url(sourceFolder) + ':' + m.uid)}" form="bulk-form" data-message-select aria-label="Select ${esc(m.envelope?.subject || 'message')} from ${esc(sender)}"><form class="row-star" method="post" action="/mail/action">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(sourceFolder)}"><input type="hidden" name="uid" value="${m.uid}"><button name="action" value="${flagged ? 'unflag' : 'flag'}" title="${flagged ? 'Remove star' : 'Star message'}" aria-label="${flagged ? 'Remove star' : 'Star message'}" class="${flagged ? 'is-starred' : ''}">${icon('star', 17)}</button></form><a class="message-row${m.uid === selectedUid && sourceFolder === folder ? ' selected' : ''}${m.flags?.has('\\Seen') ? '' : ' unread'}" href="/mail/message?folder=${url(sourceFolder)}&uid=${m.uid}${query ? `&q=${url(query)}` : ''}"><span class="avatar" style="--avatar-hue:${hue}">${esc(initials)}</span><span class="message-copy"><span class="message-top"><strong>${esc(sender)}</strong><time>${esc(shortDate(m.internalDate || Date.now()))}</time></span><span class="message-subject">${esc(m.envelope?.subject || '(no subject)')}</span><span class="message-preview">${esc(from.address || 'Message') }</span></span></a></div>`);
+  }
+  const rows = list.join('') || `<div class="list-empty">${query ? 'No recent messages match your search.' : 'Nothing in this folder yet.'}</div>`;
+  const count = query ? `${messages.length} matching recent messages` : `${data.count} messages`;
+  return { rows, count, unread: data.unread };
+}
+function mailWorkspace(req, folder, data, selected = null, compose = null, mailSettings = null) {
+  const query = String(req.query.q || '').slice(0, 100).trim();
+  const snapshot = listSnapshot(req, folder, data, query, selected?.uid);
+  const standardFolders = ['INBOX', 'Sent', 'Drafts', 'Archive', 'Junk', 'Trash'];
+  const folderLink = name => `<a class="folder-link${name.toLowerCase() === folder.toLowerCase() ? ' active' : ''}" href="/mail?folder=${url(name)}">${icon(folderIcon(name), 18)}<span>${esc(folderName(name))}</span>${data.unread[name.toLowerCase()] ? `<small>${data.unread[name.toLowerCase()]}</small>` : ''}</a>`;
+  const primaryLinks = ['INBOX', 'All Mail', 'Starred', 'Sent', 'Drafts'].map(folderLink).join('');
+  const moreLinks = ['Archive', 'Junk', 'Trash'].map(folderLink).join('');
+  const customLinks = data.folders.filter(entry => !standardFolders.some(name => name.toLowerCase() === entry.path.toLowerCase())).map(entry => folderLink(entry.path)).join('');
+  const bulkToolbar = `<form id="bulk-form" class="bulk-toolbar" method="post" action="/mail/bulk" data-bulk-form>${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><label class="select-all-label" title="Select all shown messages"><input type="checkbox" data-select-all aria-label="Select all shown messages"></label><span class="bulk-count" data-selected-count>0 selected</span><div class="bulk-actions"><button name="action" value="archive" title="Archive selected" aria-label="Archive selected" disabled>${icon('archive', 17)}</button><button name="action" value="delete" title="Delete selected" aria-label="Delete selected" disabled>${icon('trash', 17)}</button><button name="action" value="read" title="Mark selected as read" aria-label="Mark selected as read" disabled>${icon('check', 17)}</button><button name="action" value="unread" title="Mark selected as unread" aria-label="Mark selected as unread" disabled>${icon('inbox', 17)}</button><button name="action" value="junk" title="Move selected to Spam" aria-label="Move selected to Spam" disabled>${icon('ban', 17)}</button><button name="action" value="flag" title="Star selected" aria-label="Star selected" disabled>${icon('star', 17)}</button></div></form>`;
+  const listHtml = `<section class="mail-list" data-mail-folder="${esc(folder)}" data-selected-uid="${selected?.uid || ''}"><div class="list-heading"><div><h1>${esc(folderName(folder))}</h1><span data-message-count>${snapshot.count}</span></div><a class="icon-button" href="/mail?folder=${url(folder)}" title="Refresh">${icon('refresh')}</a></div>${bulkToolbar}<div class="list-scroll">${snapshot.rows}</div></section>`;
+  const sidebar = `<aside class="mail-sidebar"><a class="sidebar-compose" href="/mail/compose">${icon('compose', 19)}<span>Compose</span></a><nav class="folder-nav primary-folders">${primaryLinks}</nav><details class="sidebar-more" ${['archive', 'junk', 'trash'].includes(folder.toLowerCase()) ? 'open' : ''}><summary>${icon('menu', 17)}<span>More</span></summary><nav class="folder-nav">${moreLinks}</nav></details><div class="sidebar-labels-head"><strong>Labels</strong><details class="label-create"><summary title="Create label" aria-label="Create label">+</summary><form method="post" action="/mail/folders">${csrfInput(req)}<label>New label<input name="name" maxlength="40" required placeholder="Project name"></label><button type="submit">Create</button></form></details></div><nav class="folder-nav label-nav">${customLinks || '<p class="label-empty">No labels yet</p>'}</nav><div class="sidebar-bottom"><a href="/mail/settings">${icon('settings', 17)} Settings</a>${req.session.admin ? `<a href="/admin">${icon('settings', 17)} Administration</a>` : ''}<form method="post" action="/mail/logout">${csrfInput(req)}<button>${icon('arrow', 17)} Sign out</button></form></div></aside>`;
+  let reader;
+  if (compose) {
+    reader = composeView(req, folder, compose);
+  } else if (selected) {
+    const m = selected.mail;
+    const attachments = m.attachments.map((a, i) => `<a class="attachment" href="/mail/attachment?folder=${url(folder)}&uid=${selected.uid}&index=${i}">${icon('attach', 17)} <span>${esc(a.filename || `Attachment ${i + 1}`)}</span><small>${Math.ceil(a.size / 1024)} KB</small></a>`).join('');
+    const replyTo = (m.from?.value || [])[0]?.address || '';
+    const imagesHidden = req.query.images === '0';
+    const imageNotice = imagesHidden ? `Sender images are hidden for this message. <a href="/mail/message?folder=${url(folder)}&uid=${selected.uid}">Show images</a>` : `Sender images are shown for this message. <a href="/mail/message?folder=${url(folder)}&uid=${selected.uid}&images=0">Hide images</a>`;
+    const content = m.html ? `<div class="html-message"><div class="image-notice">${imageNotice}</div><iframe title="Message content" sandbox="allow-popups" referrerpolicy="no-referrer" src="/mail/render?folder=${url(folder)}&uid=${selected.uid}${imagesHidden ? '&images=0' : ''}"></iframe></div>` : `<div class="reader-text">${esc(m.text || '')}</div>`;
+    reader = `<div class="reader-top"><a class="mobile-back" href="/mail?folder=${url(folder)}">${icon('arrow', 17)} Back to ${esc(folderName(folder))}</a><p class="reader-kicker">${esc(folderName(folder))}</p><h2>${esc(m.subject || '(no subject)')}</h2><div class="reader-actions">${folder.toLowerCase() === 'drafts' ? `<a class="tool-button" href="/mail/compose?draft=${selected.uid}">${icon('compose', 17)} Edit draft</a>` : `<a class="tool-button" href="/mail/compose?mode=reply&folder=${url(folder)}&uid=${selected.uid}">${icon('reply', 17)} Reply</a><a class="tool-button" href="/mail/compose?mode=replyall&folder=${url(folder)}&uid=${selected.uid}">Reply all</a><a class="tool-button" href="/mail/compose?mode=forward&folder=${url(folder)}&uid=${selected.uid}">Forward</a>`}<form method="post" action="/mail/delete">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><input type="hidden" name="uid" value="${selected.uid}"><button class="tool-button danger-tool">${icon('trash', 17)} Delete</button></form></div></div><div class="sender-line"><span class="avatar large" style="--avatar-hue:${[...replyTo].reduce((n,c)=>n+c.charCodeAt(0),0)%360}">${esc((m.from?.value?.[0]?.name || replyTo || '?').slice(0,2).toUpperCase())}</span><div><strong>${esc(addressText(m.from?.value))}</strong><small>To ${esc(addressText(m.to?.value))}</small></div><time>${esc(m.date?.toLocaleString() || '')}</time></div>${attachments ? `<div class="attachments">${attachments}</div>` : ''}${content}`;
+    reader = reader.replace('<div class="sender-line">', messageControls(req, folder, data, selected) + '<div class="sender-line">');
+  } else {
+    reader = `<div class="reader-empty"><div class="empty-art"><div class="empty-letter"></div><div class="empty-envelope"></div></div><h2>Select a message to read</h2><p>Choose an email from the list, or start a new one.</p><a class="empty-compose" href="/mail/compose">${icon('compose', 17)} New message</a></div>`;
+  }
+  const notice = req.query.message ? `<div class="mail-notice">${esc(String(req.query.message).slice(0, 180))}</div>` : '';
+  const toolbar = ribbonChrome(req, folder, data, selected);
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261126-logincompact1"><link rel="stylesheet" href="/accounts.css?v=20261126-logincompact1"><link rel="stylesheet" href="/mail-list.css?v=20261126-logincompact1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261126-logincompact1">' : ''}<link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261126-logincompact1" defer></script><script src="/accounts.js?v=20261126-logincompact1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script>${compose ? '<script src="/composer.js?v=20261126-logincompact1" defer></script>' : ''}</body></html>`;
+}
+app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX'); const data = await folderData(req.session.mail, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
+app.get('/mail/list-updates', requireMailJson, async (req, res) => {
+  const mail = req.session.mail;
+  if (req.get('X-Kinode-Mailbox') !== encodeURIComponent(mail.address)) return res.sendStatus(409);
+  const folder = String(req.query.folder || 'INBOX');
+  const query = String(req.query.q || '').slice(0, 100).trim();
+  const data = await folderData(mail, folder);
+  if (mail !== req.session.mail) return res.sendStatus(409);
+  res.json(listSnapshot(req, folder, data, query, Number(req.query.uid)));
+});
+app.get('/mail/settings', requireMail, async (req, res) => { const [data, settings] = await Promise.all([folderData(req.session.mail, 'INBOX'), loadMailboxSettings(req.session.mail.address)]); res.type('html').send(mailWorkspace(req, 'INBOX', data, null, null, settings)); });
+app.get('/mail/help', requireMail, (req, res) => sendPage(req, res, 'Mail help', '<section class="card"><h2>Using webmail</h2><p><a href="/source">Source code</a></p><p>Choose a folder and message, then use the Home ribbon to reply, forward, archive, move, flag, or delete it. The View ribbon changes the layout on this device. You can set a signature in View settings.</p><p>Commands that need a selected message become available when you open one. Gray commands require features that are not connected to this mail server.</p><p><a class="button" href="/mail">Back to mail</a></p></section>'));
+app.post('/mail/settings/signature', requireMail, checkCsrf, async (req, res) => {
+  const signature = String(req.body.signature || '').replace(/\r\n/g, '\n').trim();
+  if (signature.length > 2000) throw new Error('Signature is too long');
+  await saveMailboxSettings(req.session.mail.address, { signature });
+  res.redirect('/mail/settings#signature');
+});
+function addressText(list) { return (list || []).map(x => x.name ? `${x.name} <${x.address}>` : x.address).join(', '); }
+async function getParsed(mail, folder, uid) {
+  return withImap(mail, async client => {
+    const lock = await client.getMailboxLock(folder);
+    try { const message = await client.fetchOne(String(uid), { uid: true, source: true, flags: true }, { uid: true }); if (!message?.source) throw new Error('Message not found'); await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }); const parsed = await simpleParser(message.source); parsed._flags = message.flags || new Set(); return parsed; }
+    finally { lock.release(); }
+  });
+}
+app.get('/mail/message', requireMail, async (req, res) => {
+  const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
+  if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
+  const m = await getParsed(req.session.mail, folder, uid);
+  const data = await folderData(req.session.mail, folder);
+  res.type('html').send(mailWorkspace(req, folder, data, { uid, mail: m }));
+});
+app.get('/mail/render', requireMail, async (req, res) => {
+  const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
+  if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
+  const m = await getParsed(req.session.mail, folder, uid);
+  let html = m.html || `<pre>${esc(m.text || '')}</pre>`;
+  for (const attachment of m.attachments) {
+    if (attachment.contentId && attachment.size < 1000000 && attachment.contentType.startsWith('image/')) {
+      const cid = attachment.contentId.replace(/[<>]/g, '');
+      html = html.replaceAll(`cid:${cid}`, `data:${attachment.contentType};base64,${attachment.content.toString('base64')}`);
+    }
+  }
+  html = sanitizeHtml(html, {
+    allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'center'],
+    allowedAttributes: { '*': ['style', 'align', 'width', 'height'], a: ['href', 'target', 'rel'], img: ['src', 'alt', 'width', 'height', 'style'], td: ['colspan', 'rowspan'], th: ['colspan', 'rowspan'] },
+    allowedStyles: { '*': {
+      'text-align': [/^(left|right|center|justify)$/i],
+      'font-weight': [/^(bold|normal|[1-9]00)$/i],
+      'font-style': [/^(italic|normal)$/i],
+      'font-size': [/^[0-9.]+(?:px|em|rem|%)$/i],
+      'max-width': [/^[0-9.]+(?:px|em|rem|%)$/i],
+      'padding': [/^(?:[0-9.]+(?:px|em|rem|%)?\s*){1,4}$/i],
+      'margin': [/^(?:(?:auto|[0-9.]+(?:px|em|rem|%)?)\s*){1,4}$/i]
+    } },
+    allowedSchemesByTag: { img: ['https', 'data'] },
+    transformTags: { a: (tag, attribs) => ({ tagName: 'a', attribs: { ...attribs, target: '_blank', rel: 'noopener noreferrer' } }) }
+  });
+  res.removeHeader('X-Frame-Options');
+  res.setHeader('Content-Security-Policy', `default-src 'none'; img-src data:${req.query.images === '0' ? '' : ' https:'}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`);
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  const light = req.query.theme === 'light';
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;background:transparent;color:${light ? '#20242a' : '#e4e9ee'};font:15px/1.5 Arial,sans-serif;overflow-wrap:anywhere}body{padding:24px}table{max-width:100%}img{max-width:100%;height:auto}a{color:${light ? '#7b4600' : config.accent}}</style></head><body>${html}</body></html>`);
+});
+app.get('/mail/attachment', requireMail, async (req, res) => {
+  const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid), index = Number(req.query.index);
+  if (!Number.isSafeInteger(uid) || uid < 1 || !Number.isSafeInteger(index) || index < 0) throw new Error('Invalid attachment');
+  const m = await getParsed(req.session.mail, folder, uid), a = m.attachments[index];
+  if (!a) throw new Error('Attachment not found');
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Disposition', `attachment; filename="${(a.filename || 'attachment').replace(/[^a-zA-Z0-9._-]/g, '_')}"`);
+  res.send(a.content);
+});
+app.get('/mail/compose', requireMail, async (req, res) => {
+  const compose = { to: String(req.query.to || '').slice(0, 500), cc: '', bcc: '', subject: String(req.query.subject || '').slice(0, 300), text: '', html: '', attachments: [] };
+  const draftUid = Number(req.query.draft);
+  if (req.query.draft) {
+    if (!Number.isSafeInteger(draftUid) || draftUid < 1) throw new Error('Invalid draft');
+    const draft = await getParsed(req.session.mail, 'Drafts', draftUid);
+    Object.assign(compose, { draftUid, to: (draft.to?.value || []).map(a => a.address).join(', '), cc: (draft.cc?.value || []).map(a => a.address).join(', '), bcc: (draft.bcc?.value || []).map(a => a.address).join(', '), subject: draft.subject || '', text: draft.text || '', html: draft.html || '', attachments: draft.attachments });
+  } else if (['reply', 'replyall', 'forward'].includes(req.query.mode)) {
+    const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
+    if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
+    const source = await getParsed(req.session.mail, folder, uid);
+    const from = (source.replyTo?.value || source.from?.value || [])[0]?.address || '';
+    const originalSubject = source.subject || '';
+    compose.subject = `${req.query.mode === 'forward' ? 'Fwd: ' : 'Re: '}${originalSubject.replace(/^(re|fwd):\s*/i, '')}`;
+    if (req.query.mode !== 'forward') compose.to = from;
+    if (req.query.mode === 'replyall') compose.cc = [...(source.to?.value || []), ...(source.cc?.value || [])].map(a => a.address).filter(a => a && a.toLowerCase() !== req.session.mail.address.toLowerCase() && a.toLowerCase() !== from.toLowerCase()).join(', ');
+    const quote = (source.text || '').slice(0, 12000);
+    compose.html = `<p><br></p><blockquote>On ${esc(source.date?.toLocaleString() || 'an earlier date')}, ${esc(from)} wrote:<br>${esc(quote).replace(/\n/g, '<br>')}</blockquote>`;
+    compose.text = `\n\nOn ${source.date?.toLocaleString() || 'an earlier date'}, ${from} wrote:\n${quote.split('\n').map(line => '> ' + line).join('\n')}`;
+    if (req.query.mode === 'forward') Object.assign(compose, { attachments: source.attachments, forwardFolder: folder, forwardUid: uid });
+  }
+  if (!req.query.draft) {
+    const { signature } = await loadMailboxSettings(req.session.mail.address);
+    if (signature) {
+      const signatureHtml = `<p><br></p><p>--<br>${esc(signature).replace(/\n/g, '<br>')}</p>`;
+      compose.html = signatureHtml + compose.html;
+      compose.text = `\n\n--\n${signature}\n` + compose.text;
+    }
+  }
+  const data = await folderData(req.session.mail, 'INBOX');
+  res.type('html').send(mailWorkspace(req, 'INBOX', data, null, compose));
+});
+function parseRecipients(value) { return String(value || '').split(/[;,]/).map(s => s.trim().toLowerCase()).filter(Boolean); }
+async function composeMessage(req, requireComplete) {
+  const to = parseRecipients(req.body.to), cc = parseRecipients(req.body.cc), bcc = parseRecipients(req.body.bcc);
+  const recipients = [...new Set([...to, ...cc, ...bcc])];
+  const subject = String(req.body.subject || ''), text = String(req.body.bodyText || ''), html = cleanComposeHtml(req.body.bodyHtml || '');
+  const draftUid = req.body.draftUid ? Number(req.body.draftUid) : null;
+  if ((draftUid && (!Number.isSafeInteger(draftUid) || draftUid < 1)) || recipients.length > 20 || !recipients.every(validAddress) || subject.length > 300 || text.length > 30000 || html.length > 60000 || (requireComplete && (!recipients.length || !text.trim()))) throw new Error('Check recipient addresses and message length');
+  let attachments = (req.files || []).map(file => ({ filename: path.basename(file.originalname).slice(0, 180), content: file.buffer, contentType: file.mimetype }));
+  if (draftUid || req.body.forwardUid) {
+    const sourceUid = draftUid || Number(req.body.forwardUid);
+    const sourceFolder = draftUid ? 'Drafts' : String(req.body.forwardFolder || 'INBOX');
+    if (!Number.isSafeInteger(sourceUid) || sourceUid < 1) throw new Error('Invalid source message');
+    const draft = await getParsed(req.session.mail, sourceFolder, sourceUid);
+    const keep = new Set([req.body.keepAttachment].flat().map(Number));
+    attachments = [...draft.attachments.filter((a, i) => keep.has(i)).map(a => ({ filename: a.filename, content: a.content, contentType: a.contentType })), ...attachments];
+  }
+  if (attachments.length > 3 || attachments.reduce((total, a) => total + a.content.length, 0) > 12 * 1024 * 1024) throw new Error('Attachments exceed the 3-file, 12 MB total limit');
+  const compiled = new MailComposer({ from: req.session.mail.address, to: to.join(', '), cc: cc.join(', '), bcc: bcc.join(', '), subject, text, html: html || undefined, attachments, disableFileAccess: true, disableUrlAccess: true }).compile();
+  compiled.keepBcc = !requireComplete;
+  const raw = await compiled.build();
+  return { raw, recipients, draftUid };
+}
+app.post('/mail/send', requireMail, upload, checkCsrf, async (req, res) => {
+  const { raw, recipients, draftUid } = await composeMessage(req, true);
+  const transport = nodemailer.createTransport({ ...transportSettings(config, 'smtp'), auth: { user: req.session.mail.address, pass: req.session.mail.password } });
+  try { await transport.sendMail({ envelope: { from: req.session.mail.address, to: recipients }, raw }); }
+  finally { transport.close(); }
+  let saved = true;
+  try { await withImap(req.session.mail, async client => { await ensureFolders(client); await client.append('Sent', raw, ['\\Seen']); if (draftUid) { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(draftUid), { uid: true }); } finally { lock.release(); } } }); }
+  catch { saved = false; }
+  res.redirect('/mail?message=' + url(saved ? 'Message sent' : 'Message sent; could not save a copy in Sent'));
+});
+app.post('/mail/draft', requireMail, upload, checkCsrf, async (req, res) => {
+  const { raw, draftUid } = await composeMessage(req, false);
+  await withImap(req.session.mail, async client => {
+    await ensureFolders(client);
+    await client.append('Drafts', raw, ['\\Draft', '\\Seen']);
+    if (draftUid) { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(draftUid), { uid: true }); } finally { lock.release(); } }
+  });
+  res.redirect('/mail?folder=Drafts&message=' + url('Draft saved'));
+});
+app.post('/mail/draft/discard', requireMail, upload, checkCsrf, async (req, res) => {
+  const uid = Number(req.body.draftUid);
+  if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid draft');
+  await withImap(req.session.mail, async client => { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(uid), { uid: true }); } finally { lock.release(); } });
+  res.redirect('/mail?folder=Drafts&message=' + url('Draft discarded'));
+});
+app.post('/mail/folders', requireMail, checkCsrf, async (req, res) => {
+  const name = String(req.body.name || '').trim();
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,39}$/.test(name) || ['inbox', 'sent', 'drafts', 'archive', 'junk', 'trash', 'starred', 'all mail'].includes(name.toLowerCase())) return res.redirect('/mail?message=' + url('Error: Use a simple, unique label name'));
+  try {
+    await withImap(req.session.mail, async client => {
+      if ((await client.list()).some(entry => entry.path.toLowerCase() === name.toLowerCase())) throw new Error('Label already exists');
+      await client.mailboxCreate(name);
+    });
+    res.redirect('/mail?folder=' + url(name));
+  } catch { res.redirect('/mail?message=' + url('Error: Could not create that label')); }
+});
+app.post('/mail/bulk', requireMail, checkCsrf, async (req, res) => {
+  const action = String(req.body.action || '');
+  const returnFolder = String(req.body.folder || 'INBOX');
+  const values = [...new Set((Array.isArray(req.body.item) ? req.body.item : [req.body.item]).filter(Boolean).map(String))];
+  if (!['archive', 'delete', 'read', 'unread', 'junk', 'flag'].includes(action) || !values.length || values.length > 75) throw new Error('Invalid bulk action');
+  await withImap(req.session.mail, async client => {
+    const folders = await ensureFolders(client);
+    const names = new Map(folders.map(entry => [entry.path.toLowerCase(), entry.path]));
+    if (!['starred', 'all mail'].includes(returnFolder.toLowerCase()) && !names.has(returnFolder.toLowerCase())) throw new Error('Folder not found');
+    const groups = new Map();
+    for (const value of values) {
+      const split = value.lastIndexOf(':');
+      if (split < 1) throw new Error('Invalid selected message');
+      let folder;
+      try { folder = decodeURIComponent(value.slice(0, split)); } catch { throw new Error('Invalid selected folder'); }
+      const uid = Number(value.slice(split + 1));
+      const actual = names.get(folder.toLowerCase());
+      if (!actual || !Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid selected message');
+      if (!groups.has(actual)) groups.set(actual, new Set());
+      groups.get(actual).add(uid);
+    }
+    for (const [folder, uids] of groups) {
+      const lock = await client.getMailboxLock(folder);
+      try {
+        for (const uid of uids) {
+          const id = String(uid);
+          if (action === 'archive' && folder.toLowerCase() !== 'archive') await client.messageMove(id, 'Archive', { uid: true });
+          else if (action === 'junk' && folder.toLowerCase() !== 'junk') await client.messageMove(id, 'Junk', { uid: true });
+          else if (action === 'delete') {
+            if (folder.toLowerCase() === 'trash') await client.messageDelete(id, { uid: true });
+            else await client.messageMove(id, 'Trash', { uid: true });
+          } else if (action === 'read') await client.messageFlagsAdd(id, ['\\Seen'], { uid: true });
+          else if (action === 'unread') await client.messageFlagsRemove(id, ['\\Seen'], { uid: true });
+          else if (action === 'flag') await client.messageFlagsAdd(id, ['\\Flagged'], { uid: true });
+        }
+      } finally { lock.release(); }
+    }
+  });
+  res.redirect('/mail?folder=' + url(returnFolder) + '&message=' + url(`${values.length} message${values.length === 1 ? '' : 's'} updated`));
+});
+app.post('/mail/action', requireMail, checkCsrf, async (req, res) => {
+  const folder = String(req.body.folder || 'INBOX'), uid = Number(req.body.uid), action = String(req.body.action || '');
+  if (!Number.isSafeInteger(uid) || uid < 1 || !['archive', 'junk', 'inbox', 'unread', 'flag', 'unflag', 'move'].includes(action)) throw new Error('Invalid message action');
+  const result = await withImap(req.session.mail, async client => {
+    const folders = await ensureFolders(client);
+    if (!folders.some(f => f.path.toLowerCase() === folder.toLowerCase())) throw new Error('Folder not found');
+    const destination = { archive: 'Archive', junk: 'Junk', inbox: 'INBOX', move: String(req.body.target || '') }[action];
+    if (destination && !folders.some(f => f.path.toLowerCase() === destination.toLowerCase())) throw new Error('Destination not found');
+    const lock = await client.getMailboxLock(folder);
+    try {
+      if (destination) await client.messageMove(String(uid), destination, { uid: true });
+      else if (action === 'unread' || action === 'unflag') await client.messageFlagsRemove(String(uid), [action === 'unread' ? '\\Seen' : '\\Flagged'], { uid: true });
+      else await client.messageFlagsAdd(String(uid), ['\\Flagged'], { uid: true });
+    } finally { lock.release(); }
+    return destination ? `Moved to ${folderName(destination)}` : action === 'unread' ? 'Marked unread' : action === 'flag' ? 'Flagged' : 'Flag removed';
+  });
+  res.redirect('/mail?folder=' + url(folder) + '&message=' + url(result));
+});
+app.post('/mail/mark-all-read', requireMail, checkCsrf, async (req, res) => {
+  const folder = String(req.body.folder || 'INBOX');
+  await withImap(req.session.mail, async client => {
+    const folders = await ensureFolders(client);
+    if (!folders.some(entry => entry.path.toLowerCase() === folder.toLowerCase())) throw new Error('Folder not found');
+    const lock = await client.getMailboxLock(folder);
+    try { if (client.mailbox.exists) await client.messageFlagsAdd('1:*', ['\\Seen']); }
+    finally { lock.release(); }
+  });
+  res.redirect('/mail?folder=' + url(folder) + '&message=' + url('All messages marked read'));
+});
+app.post('/mail/delete', requireMail, checkCsrf, async (req, res) => {
+  const folder = String(req.body.folder || 'INBOX'), uid = Number(req.body.uid);
+  if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
+  await withImap(req.session.mail, async client => { await ensureFolders(client); const lock = await client.getMailboxLock(folder); try { if (folder.toLowerCase() === 'trash') await client.messageDelete(String(uid), { uid: true }); else await client.messageMove(String(uid), 'Trash', { uid: true }); } finally { lock.release(); } });
+  res.redirect('/mail?folder=' + url(folder) + '&message=' + url(folder.toLowerCase() === 'trash' ? 'Message permanently deleted' : 'Message moved to Trash'));
+});
+app.use((error, req, res, next) => {
+  console.error(error?.message || error);
+  if (res.headersSent) return next(error);
+  if (error instanceof multer.MulterError) return sendPage(req, res, 'Attachment limit', '<p>Attach up to three files, each no larger than 4 MB, and try again.</p><p><a href="/mail/compose">Back to compose</a></p>', '', 400);
+  sendPage(req, res, 'Mail error', '<p>Could not complete the request. Please try again.</p><p><a href="/">Home</a></p>', '', 500);
+});
+setInterval(() => { const now = Date.now(); for (const [id, s] of sessions) if (s.expires < now) sessions.delete(id); for (const [id, s] of failed) if (s.until < now) failed.delete(id); }, 60000).unref();
+app.listen(config.port, config.bind, () => console.log('Webmail listening on ' + config.bind + ':' + config.port));

@@ -1,0 +1,48 @@
+:root{font-family:"Segoe UI Variable","Segoe UI",Arial,sans-serif;color:#f1f4f7;background:#0d1117;--login-orange:var(--accent,#ff7a00);--login-line:#343d48;--login-muted:#a8b4c2}
+*{box-sizing:border-box}
+html,body{margin:0;min-height:100%}
+body{min-height:100vh}
+button,input{font:inherit}
+button{cursor:pointer}
+a{color:inherit;text-decoration:none}
+:focus-visible{outline:3px solid var(--login-orange);outline-offset:3px}
+.login-shell{min-height:100vh;display:grid;grid-template-columns:minmax(370px,46%) minmax(0,1fr)}
+.login-brand{position:relative;overflow:hidden;background:#171d25;border-right:1px solid var(--login-line);padding:34px clamp(32px,5vw,76px);display:flex;flex-direction:column;justify-content:space-between}
+.login-brand::before{content:"";position:absolute;top:0;left:0;bottom:0;width:5px;background:var(--login-orange)}
+.login-brand-link{position:relative;z-index:1;display:inline-flex;align-items:center;align-self:flex-start;gap:12px;font-weight:720;font-size:20px;letter-spacing:-.04em}
+.login-brand-link img{width:39px;height:39px;border-radius:10px}
+.login-brand-link strong{color:var(--login-orange)}
+.login-brand-story{position:relative;z-index:1;max-width:480px}
+.login-mark{display:block;width:148px;height:148px;border-radius:30px;margin:0 0 44px}
+.login-brand-story h2{font-size:clamp(42px,4.2vw,68px);line-height:1.02;letter-spacing:-.065em;font-weight:730;margin:0 0 22px}
+.login-brand-story p{font-size:17px;line-height:1.55;color:var(--login-muted);max-width:380px;margin:0}
+.login-brand-foot{color:#8995a3;font-size:12px;margin:0}
+.login-main{display:flex;align-items:center;justify-content:center;padding:48px clamp(28px,5vw,80px)}
+.login-main-inner{width:min(100%,430px)}
+.login-main h1{font-size:clamp(34px,3.2vw,47px);line-height:1.08;letter-spacing:-.055em;font-weight:710;margin:0 0 12px}
+.login-intro{color:var(--login-muted);font-size:15px;line-height:1.5;margin:0 0 34px}
+.login-error{background:#3c2528;border:1px solid #8c4a50;color:#ffe7e8;border-radius:9px;padding:12px 14px;font-size:13px;line-height:1.45;margin:0 0 22px}
+.login-form{display:grid;gap:18px}
+.login-form label{display:block;color:#e4e9ee;font-size:13px;font-weight:660;margin:0 0 8px}
+.login-form input{width:100%;height:50px;padding:0 15px;color:#f5f7fa;background:#1a2028;border:1px solid #4a5562;border-radius:8px;outline:none;font-size:15px}
+.login-form input::placeholder{color:#8895a3}
+.login-form input:focus{border-color:var(--login-orange);box-shadow:0 0 0 3px var(--accent,#ff7a00)29}
+.login-form input:-webkit-autofill{-webkit-text-fill-color:#f5f7fa;box-shadow:0 0 0 100px #1a2028 inset}
+.login-password-head{display:flex;align-items:center;justify-content:space-between}
+.login-password-head button{background:none;border:0;color:var(--login-orange);font-size:12px;font-weight:650;padding:0 0 7px}
+.login-primary,.login-passkey{width:100%;min-height:50px;border-radius:8px;font-size:15px;font-weight:700}
+.login-primary{border:1px solid var(--login-orange);background:var(--login-orange);color:#15110d;margin-top:5px}
+.login-primary:hover{background:var(--accent-hover,#ff7b26)}
+.login-divider{display:flex;align-items:center;gap:14px;color:#8793a0;font-size:12px;margin:25px 0}
+.login-divider::before,.login-divider::after{content:"";height:1px;flex:1;background:#353e49}
+.login-passkey{display:flex;align-items:center;justify-content:center;gap:11px;background:transparent;color:#edf1f5;border:1px solid #697585}
+.login-passkey:hover{background:#202833;border-color:#b6c0ca}
+.login-passkey svg{width:20px;height:20px;stroke:var(--login-orange);stroke-width:1.8;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.login-passkey:disabled{opacity:.5;cursor:not-allowed}
+.login-hint{color:#8e9baa;font-size:12px;line-height:1.55;margin:16px 0 0}
+.login-status{min-height:20px;color:#e7edf3;font-size:13px;line-height:1.45;margin:18px 0 0}
+.login-status[data-kind="error"]{color:#ff9da3}
+.login-return{display:inline-block;color:#b4c0cc;font-size:13px;margin-top:38px}
+.login-return:hover{color:var(--login-orange)}
+@media(max-width:800px){.login-shell{display:block}.login-brand{min-height:75px;padding:18px 24px}.login-brand::before{bottom:auto;right:0;width:auto;height:3px}.login-brand-story,.login-brand-foot{display:none}.login-main{min-height:calc(100vh - 75px);padding:34px 24px 54px}.login-main-inner{max-width:430px}}
+@media(max-width:430px){.login-main{align-items:flex-start;padding-top:56px}.login-main h1{font-size:34px}.login-intro{margin-bottom:28px}}
