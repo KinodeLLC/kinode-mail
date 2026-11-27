@@ -4,6 +4,8 @@ import path from 'node:path';
 import { isIP } from 'node:net';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { themes } from './themes.js';
+import { loginDesigns } from './login-designs.js';
 
 const derive = promisify(scrypt);
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -13,7 +15,8 @@ export const defaults = {
   bind: '127.0.0.1', port: 8080, origin: 'http://localhost:8080',
   imapHost: '', imapPort: 993, imapMode: 'tls',
   smtpHost: '', smtpPort: 587, smtpMode: 'starttls',
-  sourceUrl: 'https://github.com/KinodeLLC/kinode-mail', name: 'Kinode Mail', theme: 'charcoal', accent: '#ff7a00'
+  sourceUrl: 'https://github.com/KinodeLLC/kinode-mail', name: 'Kinode Mail', theme: 'charcoal', accent: '#ff7a00',
+  accentMode: 'theme', loginDesign: 'studio'
 };
 
 function hostname(value) {
@@ -37,11 +40,16 @@ export function settings(input) {
   const source = new URL(input.sourceUrl);
   if (source.protocol !== 'https:' || source.username || source.password) throw new Error('Enter an HTTPS source code URL.');
   const name = String(input.name || '').trim();
-  if (!name || name.length > 64 || !/^#[0-9a-f]{6}$/i.test(input.accent) || !['charcoal', 'midnight'].includes(input.theme)) throw new Error('Check the site name, theme, and accent color.');
+  const theme = themes.find(option => option.id === input.theme);
+  const loginDesign = input.loginDesign ?? defaults.loginDesign;
+  const accent = String(input.accent ?? '').toLowerCase();
+  const accentMode = input.accentMode ?? (accent === theme?.accent.toLowerCase() ? 'theme' : 'custom');
+  if (!name || name.length > 64 || !/^#[0-9a-f]{6}$/.test(accent) || !theme || !['theme', 'custom'].includes(accentMode)) throw new Error('Check the site name, theme, and accent color.');
+  if (!loginDesigns.some(option => option.id === loginDesign)) throw new Error('Choose a login design from the gallery.');
   return { bind: hostname(input.bind), port: port(input.port), origin: origin.origin,
     imapHost: hostname(input.imapHost), imapPort: port(input.imapPort), imapMode: tlsMode(input.imapMode),
     smtpHost: hostname(input.smtpHost), smtpPort: port(input.smtpPort), smtpMode: tlsMode(input.smtpMode),
-    sourceUrl: source.href, name, theme: input.theme, accent: input.accent.toLowerCase() };
+    sourceUrl: source.href, name, theme: theme.id, loginDesign, accentMode, accent: accentMode === 'theme' ? theme.accent : accent };
 }
 export async function passwordRecord(username, password) {
   username = String(username || '').trim();
@@ -56,7 +64,11 @@ export async function checkPassword(record, username, password) {
   return timingSafeEqual(actual, Buffer.from(record.hash, 'hex')) && username === record.username;
 }
 export async function readConfig() {
-  try { return JSON.parse(await readFile(file, 'utf8')); }
+  try {
+    const value = JSON.parse(await readFile(file, 'utf8'));
+    const theme = themes.find(option => option.id === value.theme);
+    return { loginDesign: defaults.loginDesign, accentMode: value.accent?.toLowerCase() === theme?.accent.toLowerCase() ? 'theme' : 'custom', ...value };
+  }
   catch (error) { if (error.code === 'ENOENT') throw new Error('Run npm run setup to create the first administrator.'); throw error; }
 }
 export async function saveConfig(value, firstRun = false) {
@@ -72,6 +84,17 @@ export async function saveConfig(value, firstRun = false) {
 export async function initialize(input, username, password) {
   const first = { ...settings(input), admin: await passwordRecord(username, password), encryptionKey: randomBytes(32).toString('base64') };
   await saveConfig(first, true);
+}
+let pendingWrite = Promise.resolve();
+export function updateConfig(updater) {
+  const change = pendingWrite.then(async () => {
+    const current = await readConfig();
+    const next = { ...current, ...updater(current) };
+    await saveConfig(next);
+    return next;
+  });
+  pendingWrite = change.catch(() => {});
+  return change;
 }
 export function transportSettings(config, protocol) {
   const implicit = config[protocol + 'Mode'] === 'tls';

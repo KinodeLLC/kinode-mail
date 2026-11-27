@@ -1,0 +1,58 @@
+.admin-nav {
+  display: flex; flex-wrap: wrap; gap: .4rem 1.2rem;
+  padding: .2rem 0 1.1rem; margin-bottom: 1.4rem;
+  border-bottom: 1px solid var(--theme-border,#41474f);
+}
+.admin-nav a { padding: .4rem 0; color: var(--theme-muted,#aeb7c4); }
+.admin-nav a[aria-current="page"] { color: var(--theme-text,#fff); box-shadow: 0 2px var(--accent); }
+.appearance-form .choice-gallery {
+  margin: 0 0 1.1rem; padding: 0; border: 0; min-width: 0;
+}
+.choice-gallery legend { font-size: 1.3rem; font-weight: 650; margin-bottom: .85rem; padding: 0; }
+.choice-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,190px),1fr)); gap: .75rem; }
+.choice-grid .choice-tile {
+  cursor: pointer; display: grid; overflow: hidden; gap: 0;
+  background: var(--theme-panel,#20252d); border-radius: 9px;
+  border: 2px solid var(--theme-border,#424952); color: var(--theme-text,#fff);
+}
+.choice-tile:has(:checked) { border-color: var(--theme-accent-text,var(--accent)); }
+.choice-tile:focus-within { outline: 2px solid var(--theme-text,#fff); outline-offset: 3px; }
+.choice-tile img { width: 100%; aspect-ratio: 16/10; object-fit: contain; display: block; background: var(--theme-base,#101318); }
+.choice-tile span { display: flex; align-items: center; gap: .55rem; padding: .65rem .7rem; }
+.choice-tile input[type="radio"] { width: 1rem; height: 1rem; margin: 0; accent-color: var(--accent); }
+.appearance-actions { position: sticky; bottom: 0; background: var(--theme-base,#111318); padding: .8rem 0; }
+.network-guide { display:grid; gap:1rem; }
+.network-guide h2 { margin:0 0 .7rem; }
+.network-guide ul { margin:.5rem 0; padding-left:1.3rem; }
+.network-guide li { margin:.55rem 0; }
+.network-guide code { overflow-wrap:anywhere; }
+.network-guide a, .page-main .card > a { text-decoration: underline; }
+.page-main:has(.admin-nav) { padding-top:clamp(24px,4vw,48px); }
+.page-main:has(.admin-nav) > h1 { font-size:clamp(26px,3vw,38px); margin-bottom:18px; }
+.page-main .connection-form { max-width:46rem; gap:14px; }
+.page-main .connection-form .card { margin:0; padding:18px 20px; gap:14px; }
+.connection-form .card > :is(h2,p) { margin:0; }
+.endpoint-row { display:flex; align-items:end; flex-wrap:wrap; gap:10px 16px; }
+.page-main .endpoint-row label { min-width:0; max-width:100%; gap:5px; }
+.page-main .endpoint-row input:not([type="number"]) { width:28ch; }
+.page-main .endpoint-row input[type="number"] { width:calc(5ch + 2.5rem); }
+.page-main .endpoint-row select { width:21ch; }
+.page-main :is(.connection-form,.appearance-form,.admin-auth) :is(input,select) { max-width:100%; }
+.page-main :is(.connection-form,.appearance-form,.admin-auth) :is(select,input:not([type="radio"],[type="checkbox"],[type="color"],[type="file"])) {
+  min-height:34px; padding:6px 9px; border:1px solid var(--theme-border,#48515e);
+  border-radius:6px; background:var(--theme-panel,#1c2127); color:var(--theme-text,#f2f3f5); font:inherit;
+}
+.page-main .connection-form input[type="url"], .appearance-form input[type="url"] { width:42ch; }
+.page-main .appearance-form input[name="name"], .appearance-form input[type="file"] { width:30ch; }
+.page-main .appearance-form select { width:22ch; }
+.page-main .appearance-form input[type="color"] { width:3.4rem; min-height:32px; padding:2px; }
+.page-main .appearance-form :is(input[type="checkbox"],input[type="radio"]) { width:1rem; min-height:1rem; height:1rem; padding:0; }
+.page-main .admin-auth { max-width:23rem; }
+@media (max-width: 480px) {
+  .choice-grid { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .admin-nav { gap:.2rem .9rem; }
+  .page-body .site-header { height:auto; min-height:64px; flex-wrap:wrap; gap:8px 14px; padding-block:10px; }
+  .page-body .site-header nav { flex-wrap:wrap; gap:8px 15px; }
+  .page-main :is(.connection-form,.connection-form .card,.appearance-form,.appearance-form .card) { min-width:0; grid-template-columns:minmax(0,1fr); }
+  .page-main :is(.connection-form,.appearance-form) label:not(.choice-tile) { min-width:0; grid-template-columns:minmax(0,1fr); }
+}

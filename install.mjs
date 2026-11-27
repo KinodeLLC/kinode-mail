@@ -30,5 +30,6 @@ async function install() {
   const result = spawnSync(npm, ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: target, stdio: 'inherit', shell: process.platform === 'win32' });
   if (result.error || result.status !== 0) throw new Error('Dependency installation failed. In the destination directory, retry npm ci --omit=dev --ignore-scripts.');
   console.log('Installed in ' + target + '\nOpen that directory, run npm run setup, then npm start.');
+  console.log('If you need a mail server, see the local installers directory. Router ports and DNS records are listed in README.md and in Admin → Router and DNS.');
 }
 install().catch(error => { console.error(error.message); process.exitCode = 1; });

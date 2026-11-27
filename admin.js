@@ -1,14 +1,26 @@
+import express from 'express';
+import { fileURLToPath } from 'node:url';
 import multer from 'multer';
-import { checkPassword, readConfig, saveConfig, settings } from './config.js';
+import { checkPassword, readConfig, updateConfig, settings } from './config.js';
+import { themes, themeCss } from './themes.js';
+import { loginDesigns } from './login-designs.js';
+import { networkGuide } from './network-guide.js';
+import { installMailServers } from './mail-server-installers.js';
 
+const publicPath = name => fileURLToPath(new URL('./public/' + name, import.meta.url));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 256 * 1024, files: 1, fields: 20, parts: 22, fieldSize: 4096 } }).single('logo');
 const pngSignature = Buffer.from('89504e470d0a1a0a', 'hex');
 const defaultLogo = '<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48"><rect width="48" height="48" rx="10" fill="#181b20"/><rect x="7" y="12" width="34" height="25" rx="4" fill="#ff7a00"/><path d="m9 15 15 12 15-12" stroke="#181b20" stroke-width="3" fill="none"/></svg>';
+const appearanceKeys = ['name', 'theme', 'accentMode', 'accent', 'loginDesign', 'sourceUrl'];
+const connectionKeys = ['bind', 'port', 'origin', 'imapHost', 'imapPort', 'imapMode', 'smtpHost', 'smtpPort', 'smtpMode'];
 
 export function installAdmin(app, api) {
   const { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage } = api;
+  installMailServers(app, { requireAdmin, sendPage });
+  app.use('/previews', express.static(publicPath('previews'), { index: false }));
+  app.get('/appearance.css', (req, res) => res.sendFile(publicPath('appearance.css')));
   function form(req) {
-    return '<section class="card"><form class="stack" action="/admin/login" method="post">' + csrfInput(req) +
+    return '<section class="card admin-auth"><form class="stack" action="/admin/login" method="post">' + csrfInput(req) +
       '<label>Administrator username<input name="username" autocomplete="username" required></label>' +
       '<label>Password<input name="password" type="password" autocomplete="current-password" required></label><div><button>Log in</button></div></form></section>';
   }
@@ -25,41 +37,68 @@ export function installAdmin(app, api) {
   app.post('/admin/logout', checkCsrf, (req, res) => { delete req.session.admin; res.redirect('/mail/login'); });
   app.get('/source', (req, res) => res.redirect(config.sourceUrl));
   app.get('/site-logo', (req, res) => {
+    res.set('Cache-Control', 'no-cache');
     if (config.logo) return res.type('png').send(Buffer.from(config.logo, 'base64'));
     res.type('svg').send(defaultLogo.replace('#ff7a00', config.accent));
   });
-  app.get('/brand.css', (req, res) => {
-    const palette = config.theme === 'midnight' ? '.work-body,.reader-pane,.reader-content,.page-body,.login-shell{background:#10172a}.mail-sidebar,.site-header,.login-main,.page-main .card{background:#171f35}.mail-list,.message-row{background:#1d2842}' : '';
-    res.type('css').send(':root{--accent:' + config.accent + ';--login-orange:' + config.accent + ';--accent-selection:color-mix(in srgb,var(--accent) 19%,#202328);--accent-border:color-mix(in srgb,var(--accent) 54%,#272b30);--accent-tint:color-mix(in srgb,var(--accent) 23%,#22252b);--accent-shade:color-mix(in srgb,var(--accent) 68%,#121418);--accent-hover:color-mix(in srgb,' + config.accent + ' 85%,white)}' + palette);
-  });
+  app.get('/brand.css', (req, res) => res.set('Cache-Control', 'no-cache').type('css').send(themeCss(config.theme, config.accent)));
 
+  function sections(active) {
+    const links = [['settings', '/admin', 'Connection settings'], ['appearance', '/admin/appearance', 'Appearance'], ['network', '/admin/network', 'Router and DNS'], ['servers', '/admin/mail-servers', 'Install a mail server']];
+    return '<nav class="admin-nav" aria-label="Administration">' + links.map(([id, href, label]) => '<a href="' + href + '"' + (id === active ? ' aria-current="page"' : '') + '>' + label + '</a>').join('') + '</nav>';
+  }
+  function field(value, label, key, type = 'text') {
+    return '<label>' + label + '<input required type="' + type + '" name="' + key + '" value="' + esc(value[key]) + '"></label>';
+  }
+  function select(value, label, key, options) {
+    return '<label>' + label + '<select name="' + key + '">' + options.map(([id, text]) => '<option value="' + id + '"' + (value[key] === id ? ' selected' : '') + '>' + text + '</option>').join('') + '</select></label>';
+  }
   function settingsForm(req, value) {
-    const input = (label, key, type = 'text') => '<label>' + label + '<input required type="' + type + '" name="' + key + '" value="' + esc(value[key]) + '"></label>';
-    const choice = (label, key, values) => '<label>' + label + '<select name="' + key + '">' + values.map(([code, title]) => '<option value="' + code + '"' + (value[key] === code ? ' selected' : '') + '>' + title + '</option>').join('') + '</select></label>';
     const mode = [['tls', 'Implicit TLS'], ['starttls', 'Require STARTTLS']];
-    return '<form class="stack" method="post" enctype="multipart/form-data" action="/admin/settings">' + csrfInput(req) +
+    return sections('settings') + '<form class="stack connection-form" method="post" action="/admin/settings">' + csrfInput(req) +
       '<section class="card stack"><h2>Mail servers</h2><p>Use the endpoints that accept your users’ full email addresses and mailbox passwords.</p>' +
-      input('IMAP host', 'imapHost') + input('IMAP port', 'imapPort', 'number') + choice('IMAP security', 'imapMode', mode) +
-      input('SMTP host', 'smtpHost') + input('SMTP port', 'smtpPort', 'number') + choice('SMTP security', 'smtpMode', mode) + '</section>' +
-      '<section class="card stack"><h2>Web server</h2>' + input('Listen address', 'bind') + input('Web port', 'port', 'number') + input('Public origin', 'origin', 'url') + '</section>' +
-      '<section class="card stack"><h2>Appearance</h2>' + input('Site name', 'name') + input('Accent color', 'accent', 'color') +
-      choice('Theme', 'theme', [['charcoal', 'Charcoal'], ['midnight', 'Midnight']]) +
-      '<label>Upload a PNG logo (up to 256 KB)<input type="file" name="logo" accept="image/png"></label><label><span><input type="checkbox" name="resetLogo" value="yes"> Restore default logo</span></label>' +
-      input('Source code URL for this installation', 'sourceUrl', 'url') + '</section><div><button>Save settings</button></div><p>Restart the webmail process to apply saved settings.</p></form>' +
+      '<div class="endpoint-row">' + field(value, 'IMAP host', 'imapHost') + field(value, 'IMAP port', 'imapPort', 'number') + select(value, 'IMAP security', 'imapMode', mode) + '</div>' +
+      '<div class="endpoint-row">' + field(value, 'SMTP host', 'smtpHost') + field(value, 'SMTP port', 'smtpPort', 'number') + select(value, 'SMTP security', 'smtpMode', mode) + '</div></section>' +
+      '<section class="card stack"><h2>Web server</h2><div class="endpoint-row">' + field(value, 'Listen address', 'bind') + field(value, 'Web port', 'port', 'number') + '</div>' + field(value, 'Public origin', 'origin', 'url') +
+      '<a href="/admin/network">View router ports and DNS records for this setup</a></section><div><button>Save settings</button></div><p>Restart webmail to apply connection changes.</p></form>' +
       '<form method="post" action="/admin/logout">' + csrfInput(req) + '<button class="secondary">Log out</button></form>';
   }
-  app.get('/admin', requireAdmin, async (req, res) => sendPage(req, res, 'Webmail administration', settingsForm(req, await readConfig()), req.query.saved === '1' ? 'Settings saved. Restart webmail to apply them.' : ''));
-  app.post('/admin/settings', requireAdmin, upload, checkCsrf, async (req, res) => {
-    let next;
+  function gallery(title, key, dir, options, value) {
+    return '<fieldset class="choice-gallery"><legend>' + title + '</legend><div class="choice-grid">' + options.map(option =>
+      '<label class="choice-tile"><img loading="lazy" src="/previews/' + dir + '/' + option.id + '.webp" alt=""><span><input required type="radio" name="' + key + '" value="' + option.id + '"' +
+      (value[key] === option.id ? ' checked' : '') + '>' + esc(option.label) + '</span></label>').join('') + '</div></fieldset>';
+  }
+  function appearanceForm(req, value) {
+    return sections('appearance') + '<form class="stack appearance-form" method="post" enctype="multipart/form-data" action="/admin/appearance">' + csrfInput(req) +
+      gallery('Mail color theme', 'theme', 'themes', themes, value) + gallery('Login page design', 'loginDesign', 'logins', loginDesigns, value) +
+      '<section class="card stack"><h2>Branding</h2>' + field(value, 'Site name', 'name') +
+      select(value, 'Accent', 'accentMode', [['theme', 'Use the theme color'], ['custom', 'Use my custom color']]) + field(value, 'Custom color', 'accent', 'color') +
+      '<label>Logo (PNG, up to 256 KB)<input type="file" name="logo" accept="image/png"></label><label><span><input type="checkbox" name="resetLogo" value="yes"> Restore default logo</span></label>' +
+      field(value, 'Source code URL', 'sourceUrl', 'url') + '</section><div class="appearance-actions"><button>Save appearance</button></div></form>';
+  }
+  app.get('/admin', requireAdmin, async (req, res) => sendPage(req, res, 'Webmail administration', settingsForm(req, await readConfig()), req.query.saved === '1' ? 'Settings saved. Restart webmail to apply connection changes.' : ''));
+  app.get('/admin/appearance', requireAdmin, async (req, res) => sendPage(req, res, 'Appearance', appearanceForm(req, await readConfig()), req.query.saved === '1' ? 'Appearance saved.' : ''));
+  app.get('/admin/network', requireAdmin, async (req, res) => sendPage(req, res, 'Router and DNS', sections('network') + networkGuide(await readConfig(), esc)));
+
+  async function save(req, res) {
+    const appearance = req.path === '/admin/appearance';
+    const keys = appearance ? appearanceKeys : [...connectionKeys, ...appearanceKeys];
+    const inputs = Object.fromEntries(keys.filter(k => Object.hasOwn(req.body, k)).map(k => [k, req.body[k]]));
+    // Older admin pages sent an explicit accent without the newer mode selector.
+    if (inputs.accent !== undefined && inputs.accentMode === undefined) inputs.accentMode = 'custom';
     try {
-      next = settings(req.body);
       if (req.file && (req.file.buffer.length < 24 || !req.file.buffer.subarray(0, 8).equals(pngSignature) || req.file.buffer.toString('ascii', 12, 16) !== 'IHDR')) throw new Error('Choose a PNG image.');
+      const next = await updateConfig(current => ({
+        ...settings({ ...current, ...inputs }),
+        logo: req.body.resetLogo === 'yes' ? null : req.file?.buffer.toString('base64') ?? current.logo ?? null
+      }));
+      for (const key of [...appearanceKeys, 'logo']) config[key] = next[key];
     } catch (error) {
-      return sendPage(req, res, 'Webmail administration', settingsForm(req, await readConfig()), 'Error: ' + error.message, 400);
+      const current = await readConfig();
+      const render = appearance ? appearanceForm : settingsForm;
+      return sendPage(req, res, appearance ? 'Appearance' : 'Webmail administration', render(req, current), 'Error: ' + error.message, 400);
     }
-    const current = await readConfig();
-    const logo = req.body.resetLogo === 'yes' ? null : req.file?.buffer.toString('base64') || current.logo || null;
-    await saveConfig({ ...current, ...next, logo });
-    res.redirect('/admin?saved=1');
-  });
+    res.redirect(appearance ? '/admin/appearance?saved=1' : '/admin?saved=1');
+  }
+  app.post(['/admin/settings', '/admin/appearance'], requireAdmin, upload, checkCsrf, save);
 }

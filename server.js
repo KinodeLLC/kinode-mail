@@ -11,7 +11,9 @@ import { loadPasskeyRecord, protectPassword, relyingParty, removePasskeyRecord, 
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { installAdmin } from './admin.js';
+import { loginDesigns, resolveLoginDesign } from './login-designs.js';
 import { dataDir, readConfig, transportSettings } from './config.js';
+import { readerColors } from './themes.js';
 import { folderClient } from './folders.js';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -43,6 +45,7 @@ app.use('/accounts.js', express.static(path.join(here, 'public', 'accounts.js'),
 app.use('/mail-list.css', express.static(path.join(here, 'public', 'mail-list.css'), { maxAge: 0 }));
 app.use('/mail-list.js', express.static(path.join(here, 'public', 'mail-list.js'), { maxAge: 0 }));
 app.use('/login.css', express.static(path.join(here, 'public', 'login.css'), { maxAge: 0 }));
+app.use('/login-designs.css', express.static(path.join(here, 'public', 'login-designs.css'), { maxAge: 0 }));
 app.use('/login.js', express.static(path.join(here, 'public', 'login.js'), { maxAge: 0 }));
 app.use('/passkey-settings.js', express.static(path.join(here, 'public', 'passkey-settings.js'), { maxAge: 0 }));
 app.get('/webauthn-browser.js', (req, res) => res.sendFile(path.join(here, 'node_modules', '@simplewebauthn', 'browser', 'dist', 'bundle', 'index.umd.min.js')));
@@ -73,7 +76,7 @@ function csrfInput(req) { return `<input type="hidden" name="csrf" value="${esc(
 function layout(req, title, body, message = '') {
   const nav = `<a href="/">Home</a>${req.session.mail ? '<a href="/mail">Webmail</a>' : ''}${req.session.admin ? '<a href="/admin">Admin</a>' : ''}`;
   const notice = message ? `<p class="${message.startsWith('Error:') ? 'error' : 'success'}">${esc(message)}</p>` : '';
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(title)} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/brand.css"></head><body class="page-body"><header class="site-header"><a class="brand" href="/"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><nav>${nav}<a href="/source">Source code</a></nav></header><main class="page-main"><h1>${esc(title)}</h1>${notice}${body}</main></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(title)} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/brand.css"><link rel="stylesheet" href="/appearance.css"></head><body class="page-body"><header class="site-header"><a class="brand" href="/"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><nav>${nav}<a href="/source">Source code</a></nav></header><main class="page-main"><h1>${esc(title)}</h1>${notice}${body}</main></body></html>`;
 }
 function sendPage(req, res, title, body, message, status = 200) { res.status(status).type('html').send(layout(req, title, body, message)); }
 function checkCsrf(req, res, next) {
@@ -113,9 +116,38 @@ async function withImap(mail, fn) {
   finally { await client.logout().catch(() => {}); }
 }
 function validAddress(v) { return addressRe.test(v) && v.length <= 254; }
-function loginPage(req, title, address = '', message = '') {
+function loginPage(req, title, address = '', message = '', designId) {
+  const design = resolveLoginDesign(designId ?? config.loginDesign);
+  const preview = designId !== undefined;
+  const name = esc(config.name);
   const alert = message ? `<p class="login-error" role="alert">${esc(message)}</p>` : '';
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#0d1117"><link rel="icon" href="/site-logo"><title>${esc(title)} · ${esc(config.name)}</title><link rel="stylesheet" href="/login.css?v=20261126-passkeys1"><script src="/webauthn-browser.js" defer></script><script src="/login.js?v=20261126-passkeys1" defer></script><link rel="stylesheet" href="/brand.css"></head><body><div class="login-shell"><aside class="login-brand"><a class="login-brand-link" href="/"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><div class="login-brand-story"><img class="login-mark" src="/site-logo" alt=""><h2>Your mail.<br>Your server.</h2><p>Read and send mail for the addresses on your mail server.</p></div><p class="login-brand-foot">${esc(config.name)}</p></aside><main class="login-main"><div class="login-main-inner"><h1>${esc(title)}</h1><p class="login-intro">Use your full email address to continue.</p>${alert}<form class="login-form" method="post" action="/mail/login">${csrfInput(req)}<div><label for="mail-address">Email address</label><input id="mail-address" type="email" name="address" value="${esc(address)}" autocomplete="username" placeholder="you@example.com" required></div><div><div class="login-password-head"><label for="mail-password">Password</label><button type="button" data-toggle-password aria-label="Show password">Show</button></div><input id="mail-password" type="password" name="password" autocomplete="current-password" required></div><button class="login-primary" type="submit">Log in</button></form><div class="login-divider">or</div><button class="login-passkey" type="button" data-passkey-login><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="4"/><path d="M12 12h9m-3 0v3m-3-3v2"/></svg>Use a passkey or security key</button><p class="login-hint">First time using a key? Log in with your password, then add one in Settings.</p><p class="login-status" data-login-status aria-live="polite"></p><a class="login-return" href="/admin">Administration</a><a class="login-return" href="/source">Source code</a></div></main></div></body></html>`;
+  const origin = new URL(config.origin);
+  const host = ['localhost', '127.0.0.1', '[::1]'].includes(origin.hostname) ? '' : esc(origin.host);
+  const fieldOptions = preview ? 'readonly autocomplete="off"' : '';
+  const story = design === 'studio'
+    ? '<h2>Your mail.<br>Your server.</h2><p>Read and send mail for the addresses on your mail server.</p>'
+    : '';
+  const scripts = preview ? '' : '<script src="/webauthn-browser.js" defer></script><script src="/login.js" defer></script>';
+  const formOpen = preview ? '<div class="login-form" role="form" aria-label="Mailbox login preview">' : `<form class="login-form" method="post" action="/mail/login">${csrfInput(req)}`;
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="/site-logo"><title>${esc(title)} · ${name}</title>
+<link rel="stylesheet" href="/login.css"><link rel="stylesheet" href="/brand.css"><link rel="stylesheet" href="/login-designs.css">${scripts}
+</head><body data-login-design="${design}"><div class="login-shell">
+<aside class="login-brand"><a class="login-brand-link" href="/"><img src="/site-logo" alt=""><span>${name}</span></a>
+<div class="login-brand-story"><img class="login-mark" src="/site-logo" alt="">${story}</div>
+<p class="login-brand-foot">${host || (design === 'studio' ? name : '')}</p></aside>
+<main class="login-main"><div class="login-main-inner">
+<div class="login-heading"><h1>${esc(title)}</h1><p class="login-intro">Use your full email address to continue.</p></div>
+<div class="login-fields">${alert}${formOpen}
+<div><label for="mail-address">Email address</label><input id="mail-address" type="email" name="address" value="${esc(address)}" ${fieldOptions || 'autocomplete="username"'} placeholder="you@example.com" required></div>
+<div><div class="login-password-head"><label for="mail-password">Password</label><button type="button" data-toggle-password aria-label="Show password">Show</button></div>
+<input id="mail-password" type="password" name="password" ${fieldOptions || 'autocomplete="current-password"'} required></div>
+<button class="login-primary" type="${preview ? 'button' : 'submit'}">Log in</button>${preview ? '</div>' : '</form>'}
+<div class="login-divider">or</div><button class="login-passkey" type="button" data-passkey-login><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="8" cy="12" r="4"/><path d="M12 12h9m-3 0v3m-3-3v2"/></svg>Use a passkey or security key</button>
+<p class="login-hint">First time using a key? Log in with your password, then add one in Settings.</p><p class="login-status" data-login-status aria-live="polite"></p></div>
+<nav class="login-footer" aria-label="Site links"><a class="login-return" href="/admin">Administration</a><a class="login-return" href="/source">Source code</a></nav>
+</div></main></div></body></html>`;
 }
 function sendLoginPage(req, res, title, address = '', message = '', status = 200) { res.status(status).type('html').send(loginPage(req, title, address, message)); }
 
@@ -123,6 +155,10 @@ app.use((req, res, next) => { req.session = getSession(req, res); res.setHeader(
 app.get('/health', (req, res) => res.json({ ok: true }));
 app.get('/', (req, res) => res.redirect('/mail/login'));
 installAdmin(app, { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage });
+app.get('/admin/preview/login/:design', requireAdmin, (req, res) => {
+  if (!loginDesigns.some(design => design.id === req.params.design)) return res.sendStatus(404);
+  return res.type('html').send(loginPage(req, 'Sign in to your mailbox', '', '', req.params.design));
+});
 app.get('/mail/login', (req, res) => req.session.mail && req.query.add !== '1' ? res.redirect('/mail') : sendLoginPage(req, res, req.session.mail ? 'Add a mailbox' : 'Sign in to your mailbox', String(req.query.address || '').slice(0, 254)));
 function finishMailLogin(req, address, password) {
   req.session.mailAccounts ||= {};
@@ -524,8 +560,8 @@ app.get('/mail/render', requireMail, async (req, res) => {
   res.removeHeader('X-Frame-Options');
   res.setHeader('Content-Security-Policy', `default-src 'none'; img-src data:${req.query.images === '0' ? '' : ' https:'}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`);
   res.setHeader('Referrer-Policy', 'no-referrer');
-  const light = req.query.theme === 'light';
-  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;background:transparent;color:${light ? '#20242a' : '#e4e9ee'};font:15px/1.5 Arial,sans-serif;overflow-wrap:anywhere}body{padding:24px}table{max-width:100%}img{max-width:100%;height:auto}a{color:${light ? '#7b4600' : config.accent}}</style></head><body>${html}</body></html>`);
+  const palette = readerColors(config.theme, config.accent, req.query.theme === 'light');
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;color-scheme:${palette.light ? 'light' : 'dark'};background:transparent;color:${palette.text};font:15px/1.5 Arial,sans-serif;overflow-wrap:anywhere}body{padding:24px}table{max-width:100%}img{max-width:100%;height:auto}a{color:${palette.link}}</style></head><body>${html}</body></html>`);
 });
 app.get('/mail/attachment', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid), index = Number(req.query.index);

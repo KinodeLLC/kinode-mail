@@ -29,7 +29,7 @@ npm start
 
 Setup runs in the local terminal. It asks for the listen address, web port, public origin, mail endpoints, site name, and initial administrator credentials. The password prompt hides your input. The initial configuration can only be created once. There is no default administrator password.
 
-Open the public origin to sign in to a mailbox. Open `/admin` and sign in with the local administrator account to change the endpoints, site name, PNG logo, theme, accent, public source link, bind address, or port. Restart the webmail process after saving. Mailboxes, aliases, passwords, and delivery rules are managed with your mail provider.
+Open the public origin to sign in to a mailbox. Open `/admin` to manage the installation. **Connection settings** controls the mail endpoints, web address, and port. Restart webmail after changing those settings. **Appearance** lets you choose any of 10 mail colors and 10 login layouts, upload a PNG logo, and set your accent or source link. Appearance settings take effect on the next page load. [View the theme and login gallery](docs/appearance.md).
 
 ![Administration settings for a demo installation using its own mail servers](docs/screenshots/administration.png)
 
@@ -43,7 +43,45 @@ Open the public origin to sign in to a mailbox. Open `/admin` and sign in with t
 
 Each mailbox signs in with its full email address and mailbox password. The same credentials must work for IMAP and SMTP. Use an app password if your provider requires one. Providers that require OAuth exclusively need a different authentication integration.
 
+## Install a mail server
+
+Administrators can open **Mail server installation** from `/admin` and download a launcher for the machine that will host their mailboxes. The same scripts ship in the `installers/` directory. A separate mail host lets Kinode Mail share an existing HTTPS port through a reverse proxy.
+
+| Server | Local launch | Requirements |
+| --- | --- | --- |
+| hMailServer | Double-click the official Windows executable, or run `Install-hMailServer.ps1` in PowerShell. The PowerShell launcher verifies the download and opens the vendor setup wizard. | 64-bit Windows and permission to install a Windows service. The launcher pins [5.7.2 build 3164](https://github.com/hmailserver/hmailserver/releases/tag/hMailServer-5.7.2-b3164). The 5.6 series is archived. |
+| Stalwart | Double-click `Install-Stalwart.cmd` on Windows or run `sh Install-Stalwart.sh` on Linux or macOS. | Docker Engine with the Compose v2 plugin, Linux containers and free ports 25, 465, 993 and loopback ports 8081 and 8443. |
+
+The Stalwart launchers use the same digest-pinned multi-platform image and persistent Docker volumes. They stop if an existing container or data volume uses the installation’s name. After setup, configure your public HTTPS reverse proxy for the mail hostname to reach the local HTTPS listener on 8443 using the [Stalwart reverse proxy settings](https://stalw.art/docs/install/platform/docker/#reverse-proxy). Use DNS-based certificate issuance or supply a trusted certificate for IMAP and SMTP. Open `http://127.0.0.1:8081/admin` on the Docker host and retrieve the bootstrap password locally with `docker logs kinode-mail-stalwart`. Complete the wizard, restart with `docker restart kinode-mail-stalwart` and follow the [official guide](https://stalw.art/docs/install/platform/docker/) to configure DNS, certificates and mailbox accounts. For public mail delivery, verify the mail host’s inbound and outbound TCP port 25, DNS records and reverse DNS.
+
+Once the mail server is ready, enter its certificate hostname and TLS listeners in Kinode Mail administration. Stalwart’s defaults for webmail are IMAP 993 and SMTP 465 with implicit TLS. Each PowerShell launcher accepts `-DryRun`; the Windows and shell launchers accept `--dry-run` to print its intended installation without starting services.
+
 ## Hosting and persistence
+
+### Router ports and DNS
+
+Open **Admin → Router and DNS** for instructions using your configured hostname and ports.
+
+| How you use Kinode Mail | Router and firewall | DNS |
+| --- | --- | --- |
+| On one computer or your home LAN | Leave inbound WAN forwarding off. For other LAN devices, use a locally reachable HTTPS proxy. | Localhost needs no DNS. LAN clients can use a local DNS record for the proxy. |
+| Public webmail connected to a provider | Forward **TCP 443** to the HTTPS reverse proxy. A standard Caddy install also uses **TCP 80** for redirects and HTTP certificate validation. Keep the app's internal port private. Permit outbound connections to your provider's IMAP and SMTP ports. | Create an **A** record for `webmail` pointing to your public IPv4 address. Add **AAAA** only for working IPv6. Keep your provider's existing mail records. |
+| Run the delivery server yourself | Forward **TCP 25** to the mail server for incoming mail. Direct delivery also uses outbound TCP 25. To support external mail clients, expose **993** for IMAPS and **587** for submission with STARTTLS or **465** for implicit TLS. | Add the mail records below using the values from your delivery server. |
+
+For a home router, reserve the proxy or mail server's LAN address. Set the forwarding destination to that address, allow the matching port in the host firewall, and test the public hostname from a cellular connection. A hosted tunnel can provide HTTPS access when your ISP uses carrier-grade NAT. [Caddy HTTPS setup](https://caddyserver.com/docs/automatic-https).
+
+For your **own mail delivery server**, replace the example names and addresses with yours. `@` means the root of your DNS zone.
+
+| Record | DNS name | Value |
+| --- | --- | --- |
+| A, optionally AAAA | `mail` | Public address of the mail server. Publish AAAA only for working IPv6. |
+| MX | `@` | Priority `10`, target `mail.example.org.` |
+| TXT for SPF | `@` | One policy covering every sender. For a single IPv4 sender, an example is `v=spf1 ip4:203.0.113.10 -all`. Merge with any existing SPF record. |
+| TXT for DKIM | `SELECTOR._domainkey` | Copy the exact selector and public key generated by your signing server. Use a CNAME if your provider specifies one. |
+| TXT for DMARC | `_dmarc` | Start with `v=DMARC1; p=none`. Add a reporting address you control and verify alignment before enforcing quarantine or rejection. |
+| PTR for reverse DNS | Sending public IP | Ask your IP provider to set this to `mail.example.org`; its forward record should resolve back to that IP. |
+
+IMAP and submission use your provider's configured ports. Changing the webmail port has no effect on mail routing. [Mail submission and access standards](https://www.rfc-editor.org/rfc/rfc8314.html) · [SMTP delivery](https://www.rfc-editor.org/rfc/rfc5321.html) · [Sender DNS requirements](https://support.google.com/a/answer/81126).
 
 For a remote deployment, put an HTTPS reverse proxy in front of the listener. Forward the original Host header and restrict access to the backend port to the proxy. For local testing, use an origin such as `http://localhost:8080`. TLS certificate verification is enabled for IMAP and SMTP. For an internal certificate authority, configure Node's `NODE_EXTRA_CA_CERTS` with the path to your trusted PEM bundle.
 
