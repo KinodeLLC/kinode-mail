@@ -91,6 +91,8 @@ State defaults to `data/` in the installed application directory. To store it el
 
 ## Mail behavior
 
+Use the **⋯** menu beside a folder to mark its messages as read, move them to Trash, or empty Trash permanently. [Using folder actions](docs/folder-actions.md)
+
 ![A draft message in the demo mailbox with recipients, subject, and formatting controls](docs/screenshots/compose.png)
 
 - The active mailbox list checks for new mail every 15 seconds while visible and when the tab regains focus. It preserves the open message and selection.

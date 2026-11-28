@@ -15,6 +15,8 @@ import { loginDesigns, resolveLoginDesign } from './login-designs.js';
 import { dataDir, readConfig, transportSettings } from './config.js';
 import { readerColors } from './themes.js';
 import { folderClient } from './folders.js';
+import { installFolderActions, localHmailEmpty, trashFolder } from './folder-actions.js';
+import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
@@ -44,6 +46,7 @@ app.use('/accounts.css', express.static(path.join(here, 'public', 'accounts.css'
 app.use('/accounts.js', express.static(path.join(here, 'public', 'accounts.js'), { maxAge: 0 }));
 app.use('/mail-list.css', express.static(path.join(here, 'public', 'mail-list.css'), { maxAge: 0 }));
 app.use('/mail-list.js', express.static(path.join(here, 'public', 'mail-list.js'), { maxAge: 0 }));
+app.use('/folder-actions.js', express.static(path.join(here, 'public', 'folder-actions.js'), { maxAge: 0 }));
 app.use('/login.css', express.static(path.join(here, 'public', 'login.css'), { maxAge: 0 }));
 app.use('/login-designs.css', express.static(path.join(here, 'public', 'login-designs.css'), { maxAge: 0 }));
 app.use('/login.js', express.static(path.join(here, 'public', 'login.js'), { maxAge: 0 }));
@@ -438,7 +441,7 @@ function ribbonChrome(req, folder, data, selected) {
     group('Reader', disabled('Immersive reader', 'inbox', 'Immersive reader is not available'))
   ].join('');
   const fileMenu = `<details class="ribbon-file"><summary>File</summary><div><a href="/mail/settings">Settings</a><a href="/admin/login">Administration</a><form method="post" action="/mail/logout">${csrfInput(req)}<button>Sign out</button></form></div></details>`;
-  return `<div class="mail-tabs"><button type="button" class="ribbon-pane-toggle" data-view-action="folderPane" aria-label="Toggle folder pane">${icon('menu', 17)}</button>${fileMenu}<button type="button" data-ribbon-tab="home" class="active">Home</button><button type="button" data-ribbon-tab="view">View</button><a href="/mail/help">Help</a></div><div class="mail-ribbon"><div class="mail-ribbon-panel" data-ribbon-panel="home">${home}</div><div class="mail-ribbon-panel" data-ribbon-panel="view" hidden>${view}</div></div>`;
+  return `<div class="mail-tabs"><button type="button" class="ribbon-pane-toggle" aria-controls="mail-folders" data-view-action="folderPane" aria-label="Toggle folder pane">${icon('menu', 17)}</button>${fileMenu}<button type="button" data-ribbon-tab="home" class="active">Home</button><button type="button" data-ribbon-tab="view">View</button><a href="/mail/help">Help</a></div><div class="mail-ribbon"><div class="mail-ribbon-panel" data-ribbon-panel="home">${home}</div><div class="mail-ribbon-panel" data-ribbon-panel="view" hidden>${view}</div></div>`;
 }
 function settingsPanel(req, folder, settings) {
   return `<div class="settings-backdrop"><section class="settings-panel" aria-labelledby="settings-title"><div class="settings-head"><h1 id="settings-title">Settings</h1><a href="/mail?folder=${url(folder)}" aria-label="Close settings">×</a></div><div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections"><a href="#appearance">Appearance</a><a href="#message-list">Message list</a><a href="#reading-pane">Reading pane</a><a href="#signature">Signature</a><a href="#passkeys">Passkeys</a></nav><div class="settings-content"><section id="appearance"><h2>Appearance</h2><p>Choose how webmail looks in this browser.</p><fieldset><legend>Contrast</legend><label><input type="radio" name="contrast" value="standard" data-preference checked> Standard dark</label><label><input type="radio" name="contrast" value="high" data-preference> High contrast</label></fieldset></section><section id="message-list"><h2>Message list</h2><p>Control how much space each email takes.</p><fieldset><legend>Density</legend><label><input type="radio" name="density" value="comfortable" data-preference checked> Comfortable</label><label><input type="radio" name="density" value="compact" data-preference> Compact</label></fieldset></section><section id="reading-pane"><h2>Reading pane</h2><p>Choose where a message opens when you select it.</p><fieldset><legend>Layout</legend><label><input type="radio" name="readingPane" value="right" data-preference checked> On the right</label><label><input type="radio" name="readingPane" value="full" data-preference> Full width</label></fieldset></section><section id="signature"><h2>Signature</h2><p>Added to new messages, replies, and forwards from this address on every device.</p><form method="post" action="/mail/settings/signature">${csrfInput(req)}<label class="signature-label" for="signature-text">Your signature</label><textarea id="signature-text" name="signature" maxlength="2000" rows="6" placeholder="Name, role, and contact information">${esc(settings.signature)}</textarea><button class="primary-action" type="submit">Save signature</button></form></section><section id="passkeys"><h2>Passkeys and security keys</h2><p>Sign in without typing your mailbox password. For passkey sign-in, this server keeps a Windows-protected copy of your mailbox password. Keys work on the mail hostname where you add them.</p><label class="passkey-password-label" for="passkey-password">Confirm mailbox password</label><input id="passkey-password" type="password" autocomplete="current-password" placeholder="Mailbox password"><div class="passkey-actions"><button type="button" data-add-passkey="passkey">Add a passkey</button><button type="button" data-add-passkey="securityKey">Add a security key</button></div><p class="passkey-feedback" data-passkey-feedback aria-live="polite"></p><div class="passkey-list" data-passkey-list></div></section><p class="settings-save-note">View choices save on this device. Your signature saves with this mailbox.</p></div></div></section></div>`;
@@ -468,17 +471,44 @@ function listSnapshot(req, folder, data, query, selectedUid) {
   const count = query ? `${messages.length} matching recent messages` : `${data.count} messages`;
   return { rows, count, unread: data.unread };
 }
+function folderActionControls(req, trashPath) {
+  const fields = csrfInput(req) + `<input type="hidden" name="mailbox" value="${esc(req.session.mail.address)}"><input type="hidden" name="folder">`;
+  return `<div id="folder-action-menu" role="menu" aria-label="Folder options" hidden>
+    <a role="menuitem" tabindex="-1" data-folder-open target="_blank" rel="noopener">Open in new tab</a>
+    <button type="submit" form="folder-read-form" role="menuitem" tabindex="-1">Mark all as read</button>
+    <button type="button" role="menuitem" tabindex="-1" data-folder-empty>Empty folder…</button>
+  </div>
+  <form id="folder-read-form" method="post" action="/mail/mark-all-read" hidden>${fields}</form>
+  <dialog id="folder-empty-dialog" aria-labelledby="folder-empty-title" aria-describedby="folder-empty-status">
+    <form method="post" action="/mail/folders/empty" data-trash-path="${esc(trashPath || 'Trash')}">${fields}<input type="hidden" name="token">
+      <h2 id="folder-empty-title">Empty folder?</h2>
+      <p id="folder-empty-status" aria-live="polite"></p>
+      <div class="folder-dialog-actions"><button type="button" data-folder-cancel autofocus>Cancel</button><button type="submit" disabled>Move to Trash</button></div>
+    </form>
+  </dialog>`;
+}
 function mailWorkspace(req, folder, data, selected = null, compose = null, mailSettings = null) {
   const query = String(req.query.q || '').slice(0, 100).trim();
   const snapshot = listSnapshot(req, folder, data, query, selected?.uid);
   const standardFolders = ['INBOX', 'Sent', 'Drafts', 'Archive', 'Junk', 'Trash'];
-  const folderLink = name => `<a class="folder-link${name.toLowerCase() === folder.toLowerCase() ? ' active' : ''}" href="/mail?folder=${url(name)}">${icon(folderIcon(name), 18)}<span>${esc(folderName(name))}</span>${data.unread[name.toLowerCase()] ? `<small>${data.unread[name.toLowerCase()]}</small>` : ''}</a>`;
+  const trashPath = trashFolder(data.folders)?.path;
+  const entries = new Map(data.folders.map(entry => [entry.path, entry]));
+  const folderLink = requestedName => {
+    const entry = entries.get(requestedName) || (standardFolders.includes(requestedName) && data.folders.find(item => item.path.toLowerCase() === requestedName.toLowerCase()));
+    const name = entry?.path || requestedName;
+    const virtual = name === 'Starred' || name === 'All Mail' || ['\\All', '\\Flagged'].includes(entry?.specialUse) || entry?.flags?.has('\\Noselect');
+    const active = name.toLowerCase() === folder.toLowerCase();
+    const label = esc(folderName(name));
+    const unread = data.unread[name.toLowerCase()];
+    return `<div class="folder-row${active ? ' current-folder' : ''}"><a class="folder-link${active ? ' active' : ''}" href="/mail?folder=${url(name)}" aria-label="${label}"${active ? ' aria-current="page"' : ''}>${icon(folderIcon(name), 18)}<span>${label}</span>${unread ? `<small>${unread}</small>` : ''}</a>
+      <button type="button" class="folder-options" data-folder-options="${esc(name)}" data-folder-label="${label}"${virtual ? ' data-folder-view' : ''}${name === trashPath ? ' data-is-trash' : ''} aria-label="Options for ${label}" title="Options for ${label}" aria-controls="folder-action-menu" aria-haspopup="menu" aria-expanded="false">•••</button></div>`;
+  };
   const primaryLinks = ['INBOX', 'All Mail', 'Starred', 'Sent', 'Drafts'].map(folderLink).join('');
   const moreLinks = ['Archive', 'Junk', 'Trash'].map(folderLink).join('');
   const customLinks = data.folders.filter(entry => !standardFolders.some(name => name.toLowerCase() === entry.path.toLowerCase())).map(entry => folderLink(entry.path)).join('');
   const bulkToolbar = `<form id="bulk-form" class="bulk-toolbar" method="post" action="/mail/bulk" data-bulk-form>${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><label class="select-all-label" title="Select all shown messages"><input type="checkbox" data-select-all aria-label="Select all shown messages"></label><span class="bulk-count" data-selected-count>0 selected</span><div class="bulk-actions"><button name="action" value="archive" title="Archive selected" aria-label="Archive selected" disabled>${icon('archive', 17)}</button><button name="action" value="delete" title="Delete selected" aria-label="Delete selected" disabled>${icon('trash', 17)}</button><button name="action" value="read" title="Mark selected as read" aria-label="Mark selected as read" disabled>${icon('check', 17)}</button><button name="action" value="unread" title="Mark selected as unread" aria-label="Mark selected as unread" disabled>${icon('inbox', 17)}</button><button name="action" value="junk" title="Move selected to Spam" aria-label="Move selected to Spam" disabled>${icon('ban', 17)}</button><button name="action" value="flag" title="Star selected" aria-label="Star selected" disabled>${icon('star', 17)}</button></div></form>`;
   const listHtml = `<section class="mail-list" data-mail-folder="${esc(folder)}" data-selected-uid="${selected?.uid || ''}"><div class="list-heading"><div><h1>${esc(folderName(folder))}</h1><span data-message-count>${snapshot.count}</span></div><a class="icon-button" href="/mail?folder=${url(folder)}" title="Refresh">${icon('refresh')}</a></div>${bulkToolbar}<div class="list-scroll">${snapshot.rows}</div></section>`;
-  const sidebar = `<aside class="mail-sidebar"><a class="sidebar-compose" href="/mail/compose">${icon('compose', 19)}<span>Compose</span></a><nav class="folder-nav primary-folders">${primaryLinks}</nav><details class="sidebar-more" ${['archive', 'junk', 'trash'].includes(folder.toLowerCase()) ? 'open' : ''}><summary>${icon('menu', 17)}<span>More</span></summary><nav class="folder-nav">${moreLinks}</nav></details><div class="sidebar-labels-head"><strong>Labels</strong><details class="label-create"><summary title="Create label" aria-label="Create label">+</summary><form method="post" action="/mail/folders">${csrfInput(req)}<label>New label<input name="name" maxlength="40" required placeholder="Project name"></label><button type="submit">Create</button></form></details></div><nav class="folder-nav label-nav">${customLinks || '<p class="label-empty">No labels yet</p>'}</nav><div class="sidebar-bottom"><a href="/mail/settings">${icon('settings', 17)} Settings</a>${req.session.admin ? `<a href="/admin">${icon('settings', 17)} Administration</a>` : ''}<form method="post" action="/mail/logout">${csrfInput(req)}<button>${icon('arrow', 17)} Sign out</button></form></div></aside>`;
+  const sidebar = `<aside id="mail-folders" class="mail-sidebar"><a class="sidebar-compose" href="/mail/compose">${icon('compose', 19)}<span>Compose</span></a><nav class="folder-nav primary-folders">${primaryLinks}</nav><details class="sidebar-more" ${['archive', 'junk', 'trash'].includes(folder.toLowerCase()) ? 'open' : ''}><summary>${icon('menu', 17)}<span>More</span></summary><nav class="folder-nav">${moreLinks}</nav></details><div class="sidebar-labels-head"><strong>Labels</strong><details class="label-create"><summary title="Create label" aria-label="Create label">+</summary><form method="post" action="/mail/folders">${csrfInput(req)}<label>New label<input name="name" maxlength="40" required placeholder="Project name"></label><button type="submit">Create</button></form></details></div><nav class="folder-nav label-nav">${customLinks || '<p class="label-empty">No labels yet</p>'}</nav><div class="sidebar-bottom"><a href="/mail/settings">${icon('settings', 17)} Settings</a>${req.session.admin ? `<a href="/admin">${icon('settings', 17)} Administration</a>` : ''}<form method="post" action="/mail/logout">${csrfInput(req)}<button>${icon('arrow', 17)} Sign out</button></form></div></aside>`;
   let reader;
   if (compose) {
     reader = composeView(req, folder, compose);
@@ -496,7 +526,7 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, mailS
   }
   const notice = req.query.message ? `<div class="mail-notice">${esc(String(req.query.message).slice(0, 180))}</div>` : '';
   const toolbar = ribbonChrome(req, folder, data, selected);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261126-logincompact1"><link rel="stylesheet" href="/accounts.css?v=20261126-logincompact1"><link rel="stylesheet" href="/mail-list.css?v=20261126-logincompact1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261126-logincompact1">' : ''}<link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261126-logincompact1" defer></script><script src="/accounts.js?v=20261126-logincompact1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script>${compose ? '<script src="/composer.js?v=20261126-logincompact1" defer></script>' : ''}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261126-logincompact1"><link rel="stylesheet" href="/accounts.css?v=20261126-logincompact1"><link rel="stylesheet" href="/mail-list.css?v=20261127-folders">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261126-logincompact1">' : ''}<link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${folderActionControls(req, trashPath)}${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261127-folders" defer></script><script src="/accounts.js?v=20261126-logincompact1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script>${compose ? '<script src="/composer.js?v=20261126-logincompact1" defer></script>' : ''}</body></html>`;
 }
 app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX'); const data = await folderData(req.session.mail, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
 app.get('/mail/list-updates', requireMailJson, async (req, res) => {
@@ -720,7 +750,17 @@ app.post('/mail/action', requireMail, checkCsrf, async (req, res) => {
   });
   res.redirect('/mail?folder=' + url(folder) + '&message=' + url(result));
 });
+installFolderActions(app, { withImap, requireMail, requireMailJson, checkCsrf, sendPage,
+  nativeFor(mail, client) {
+    if (process.platform !== 'win32') return;
+    const address = client.socket?.remoteAddress?.replace(/^::ffff:/, '');
+    if (Object.values(networkInterfaces()).flat().some(entry => entry?.address === address)) {
+      return localHmailEmpty(mail, config.imapPort, address);
+    }
+  }
+});
 app.post('/mail/mark-all-read', requireMail, checkCsrf, async (req, res) => {
+  if (req.body.mailbox !== undefined && req.body.mailbox !== req.session.mail.address) return sendPage(req, res, 'Mailbox changed', '<p><a href="/mail">Back to webmail</a></p>', '', 409);
   const folder = String(req.body.folder || 'INBOX');
   await withImap(req.session.mail, async client => {
     const folders = await ensureFolders(client);

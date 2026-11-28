@@ -10,13 +10,14 @@ export async function folderClient(client) {
   }
   const physical = name => aliases.get(name) || name;
   const logical = new Map(Array.from(aliases, ([name, actual]) => [actual, name]));
-  const selectable = rows => rows.filter(row => !row.flags?.has('\\Noselect')).map(row => ({ ...row, path: logical.get(row.path) || row.path }));
+  const selectable = rows => rows.filter(row => !row.flags?.has('\\Noselect')).map(row => ({ ...row, physicalPath: row.path, path: logical.get(row.path) || row.path }));
   let initial = folders;
   const methods = {
     async list() { const rows = initial || await client.list(); initial = null; return selectable(rows); },
     status(name, options) { return client.status(physical(name), options); },
     getMailboxLock(name, options) { return client.getMailboxLock(physical(name), options); },
     append(name, ...args) { return client.append(physical(name), ...args); },
+    messageCopy(id, name, ...args) { return client.messageCopy(id, physical(name), ...args); },
     messageMove(id, name, ...args) { return client.messageMove(id, physical(name), ...args); }
   };
   return new Proxy(client, { get(target, key) {
