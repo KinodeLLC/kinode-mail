@@ -40,3 +40,19 @@ for (const tab of document.querySelectorAll('[data-ribbon-tab]')) {
   tab.addEventListener('click', () => window.kinodeView?.set('ribbonTab', tab.dataset.ribbonTab));
 }
 document.querySelector('[data-print-message]')?.addEventListener('click', () => window.print());
+
+const quickSteps = document.querySelector('.ribbon-quick');
+if (quickSteps) {
+  const menu = quickSteps.querySelector('form');
+  const positionMenu = () => {
+    if (!quickSteps.open || !menu) return;
+    const trigger = quickSteps.querySelector('summary').getBoundingClientRect();
+    const width = menu.getBoundingClientRect().width;
+    menu.style.left = `${Math.max(8, Math.min(trigger.left, window.innerWidth - width - 8))}px`;
+    menu.style.top = `${trigger.bottom + 5}px`;
+  };
+  quickSteps.addEventListener('toggle', positionMenu);
+  window.addEventListener('resize', positionMenu);
+  document.querySelector('.mail-ribbon-panel')?.addEventListener('scroll', positionMenu);
+  document.addEventListener('keydown', event => { if (event.key === 'Escape') quickSteps.open = false; });
+}

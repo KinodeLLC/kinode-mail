@@ -37,3 +37,15 @@ test('text, links and primary buttons retain contrast across all palettes and cu
     }
   }
 });
+
+test('ribbon icon colors remain legible in dark and light themes', () => {
+  for (const theme of themes) {
+    const css = themeCss(theme.id);
+    for (const name of ['neutral', 'green', 'red', 'gold', 'purple', 'blue']) {
+      const icon = token(css, '--ribbon-' + name);
+      for (const background of [theme.panel, token(css, '--theme-raised')]) {
+        assert.ok(ratio(icon, background) >= 4.5, [theme.id, name, icon, background].join(' '));
+      }
+    }
+  }
+});

@@ -60,6 +60,12 @@ export function themeCss(id, customAccent) {
   --theme-border: ${mix(p.panel, p.text, 0.25)}; --theme-text: ${p.text}; --theme-danger: ${p.light ? '#922d37' : '#ffacaf'};
   --theme-muted: ${readable(mix(p.reader, p.text, 0.7), pole, backgrounds)};
   --theme-accent-text: ${accentText}; --theme-on-accent: ${onAccent};
+  --ribbon-neutral: ${readable('#a1a3a8', pole, [p.panel, raised])};
+  --ribbon-green: ${readable('#7ea046', pole, [p.panel, raised])};
+  --ribbon-red: ${readable('#ad545e', pole, [p.panel, raised])};
+  --ribbon-gold: ${readable('#bd9328', pole, [p.panel, raised])};
+  --ribbon-purple: ${readable('#9875ae', pole, [p.panel, raised])};
+  --ribbon-blue: ${readable('#4d9bc4', pole, [p.panel, raised])};
   --accent: ${accent}; --accent-hover: ${hoverAccent}; --login-orange: var(--accent);
   --accent-selection: ${selection}; --accent-border: ${mix(p.panel, accentText, 0.65)};
   --accent-tint: ${selection}; --accent-shade: ${mix(accent, p.top, 0.3)};
@@ -86,7 +92,6 @@ const workspaceStyles = `
 .work-body :is(.folder-link:hover,.sidebar-more>summary:hover,.ribbon-command:hover:not(:disabled),.mail-tabs>button:hover,.tool-button:hover,.message-tools button:hover,.account-row:hover,.account-action:hover,.settings-nav a:hover,.format-toolbar button:hover) { background:var(--theme-hover);color:var(--theme-text); }
 .work-body .ribbon-command:disabled,.work-body .ribbon-command:disabled svg { color:var(--theme-muted);opacity:.52; }
 .work-body :is(.reader-kicker,.image-notice a,.compose-editor a,.row-star button.is-starred,.folder-link.active .icon,.message-row.unread .message-top time,.ribbon-new .ribbon-command,.ribbon-new .ribbon-command svg,.account-avatar,.sidebar-bottom a:hover), .page-main .table a { color:var(--theme-accent-text); }
-.work-body .ribbon-group:is(:nth-child(3),:nth-child(7)) .ribbon-command:not(:disabled),.work-body .ribbon-group:is(:nth-child(3),:nth-child(7)) .ribbon-command:not(:disabled) svg { color:var(--theme-accent-text); }
 .work-body :is(.primary-action,.sidebar-compose,.label-create button),.page-main :is(button,.button):not(.secondary,.danger) { background:var(--accent);color:var(--theme-on-accent); }
 .work-body :is(.primary-action,.sidebar-compose):hover,.page-main :is(button,.button):not(.secondary,.danger):hover { background:var(--accent-hover);color:var(--theme-on-accent); }
 .work-body .mail-tabs>button.active { color:var(--theme-text);border-bottom-color:var(--theme-accent-text); }
