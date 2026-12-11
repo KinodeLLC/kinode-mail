@@ -28,8 +28,9 @@ function port(value) {
   if (!/^\d{1,5}$/.test(String(value)) || Number(value) < 1 || Number(value) > 65535) throw new Error('Ports must be between 1 and 65535.');
   return Number(value);
 }
-function tlsMode(value) {
+function tlsMode(value, host, mode) {
   if (['tls', 'starttls'].includes(value)) return value;
+  if (value === 'plain' && mode === 'bundled-hmail' && ['127.0.0.1', 'localhost', '::1'].includes(host)) return value;
   throw new Error('Select TLS or STARTTLS.');
 }
 export function settings(input) {
@@ -46,9 +47,12 @@ export function settings(input) {
   const accentMode = input.accentMode ?? (accent === theme?.accent.toLowerCase() ? 'theme' : 'custom');
   if (!name || name.length > 64 || !/^#[0-9a-f]{6}$/.test(accent) || !theme || !['theme', 'custom'].includes(accentMode)) throw new Error('Check the site name, theme, and accent color.');
   if (!loginDesigns.some(option => option.id === loginDesign)) throw new Error('Choose a login design from the gallery.');
-  return { bind: hostname(input.bind), port: port(input.port), origin: origin.origin,
-    imapHost: hostname(input.imapHost), imapPort: port(input.imapPort), imapMode: tlsMode(input.imapMode),
-    smtpHost: hostname(input.smtpHost), smtpPort: port(input.smtpPort), smtpMode: tlsMode(input.smtpMode),
+  const imapHost = hostname(input.imapHost), smtpHost = hostname(input.smtpHost);
+  const bind = hostname(input.bind);
+  if (input.mode === 'bundled-hmail' && bind !== '127.0.0.1') throw new Error('Bundled webmail listens only on 127.0.0.1. Use an HTTPS reverse proxy for public access.');
+  return { bind, port: port(input.port), origin: origin.origin,
+    imapHost, imapPort: port(input.imapPort), imapMode: tlsMode(input.imapMode, imapHost, input.mode),
+    smtpHost, smtpPort: port(input.smtpPort), smtpMode: tlsMode(input.smtpMode, smtpHost, input.mode),
     sourceUrl: source.href, name, theme: theme.id, loginDesign, accentMode, accent: accentMode === 'theme' ? theme.accent : accent };
 }
 export async function passwordRecord(username, password) {
@@ -85,6 +89,10 @@ export async function initialize(input, username, password) {
   const first = { ...settings(input), admin: await passwordRecord(username, password), encryptionKey: randomBytes(32).toString('base64') };
   await saveConfig(first, true);
 }
+export async function initializeBundled(input) {
+  const first = { ...settings({ ...input, mode: 'bundled-hmail' }), mode: 'bundled-hmail', encryptionKey: randomBytes(32).toString('base64') };
+  await saveConfig(first, true);
+}
 let pendingWrite = Promise.resolve();
 export function updateConfig(updater) {
   const change = pendingWrite.then(async () => {
@@ -99,5 +107,5 @@ export function updateConfig(updater) {
 export function transportSettings(config, protocol) {
   const implicit = config[protocol + 'Mode'] === 'tls';
   return { host: config[protocol + 'Host'], port: config[protocol + 'Port'], secure: implicit,
-    ...(implicit ? {} : protocol === 'imap' ? { doSTARTTLS: true } : { requireTLS: true }) };
+    ...(implicit ? {} : config[protocol + 'Mode'] === 'plain' ? protocol === 'imap' ? { doSTARTTLS: false } : { ignoreTLS: true } : protocol === 'imap' ? { doSTARTTLS: true } : { requireTLS: true }) };
 }

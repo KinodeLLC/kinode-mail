@@ -9,8 +9,9 @@ import multer from 'multer';
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
 import { loadPasskeyRecord, protectPassword, relyingParty, removePasskeyRecord, savePasskeyRecord, unprotectPassword } from './passkeys.js';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
 import { installAdmin } from './admin.js';
+import { hmail } from './bundled-hmail.js';
 import { loginDesigns, resolveLoginDesign } from './login-designs.js';
 import { dataDir, readConfig, transportSettings } from './config.js';
 import { readerColors } from './themes.js';
@@ -23,6 +24,8 @@ import path from 'node:path';
 const app = express();
 const here = path.dirname(fileURLToPath(import.meta.url));
 const config = await readConfig();
+const bundled = config.mode === 'bundled-hmail';
+if (bundled && process.env.KINODE_MAIL_BUNDLED_HMAIL !== '1') throw new Error('Bundled hMailServer mode must start through bundled-start.js.');
 const sessions = new Map();
 const failed = new Map();
 const SESSION_MS = 30 * 60 * 1000;
@@ -90,7 +93,14 @@ function checkJsonCsrf(req, res, next) {
   if (!req.body?.csrf || req.body.csrf !== req.session.csrf) return res.status(403).json({ error: 'Session expired. Refresh the page and try again.' });
   next();
 }
-function requireAdmin(req, res, next) { if (!req.session.admin) return res.redirect('/admin/login'); next(); }
+async function requireAdmin(req, res, next) {
+  if (!req.session.admin || (bundled && !req.session.adminPassword)) return res.redirect('/admin/login');
+  if (bundled) {
+    try { await hmail('ping', req.session.adminPassword); }
+    catch { delete req.session.admin; delete req.session.adminPassword; return res.redirect('/admin/login'); }
+  }
+  next();
+}
 function requireMail(req, res, next) { if (!req.session.mail) return res.redirect('/mail/login'); next(); }
 function requireMailJson(req, res, next) { if (!req.session.mail) return res.status(401).json({ error: 'Session expired. Log in again.' }); next(); }
 function loginLimit(req, res, next) {
@@ -106,6 +116,16 @@ function loginLimitJson(req, res, next) {
 }
 function countFail(req) { const key = req.ip; const prev = failed.get(key); failed.set(key, { count: prev && prev.until > Date.now() ? prev.count + 1 : 1, until: Date.now() + 15 * 60 * 1000 }); }
 function clearFail(req) { failed.delete(req.ip); }
+async function revokeMailboxSessions(address, deleted = false) {
+  for (const session of sessions.values()) {
+    delete session.mailAccounts?.[address];
+    if (session.mail?.address === address) delete session.mail;
+    if (session.passkeyAuthentication?.address === address) delete session.passkeyAuthentication;
+    if (session.passkeyRegistration?.address === address) delete session.passkeyRegistration;
+  }
+  await removePasskeyRecord(address);
+  if (deleted) await unlink(mailboxSettingsPath(address)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+}
 
 function imap(mail) {
   const client = new ImapFlow({ ...transportSettings(config, 'imap'), auth: { user: mail.address, pass: mail.password }, logger: false, socketTimeout: 15000 });
@@ -157,7 +177,7 @@ function sendLoginPage(req, res, title, address = '', message = '', status = 200
 app.use((req, res, next) => { req.session = getSession(req, res); res.setHeader('Cache-Control', 'no-store'); next(); });
 app.get('/health', (req, res) => res.json({ ok: true }));
 app.get('/', (req, res) => res.redirect('/mail/login'));
-installAdmin(app, { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage });
+installAdmin(app, { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage, revokeMailboxSessions });
 app.get('/admin/preview/login/:design', requireAdmin, (req, res) => {
   if (!loginDesigns.some(design => design.id === req.params.design)) return res.sendStatus(404);
   return res.type('html').send(loginPage(req, 'Sign in to your mailbox', '', '', req.params.design));

@@ -6,6 +6,8 @@ import { themes, themeCss } from './themes.js';
 import { loginDesigns } from './login-designs.js';
 import { networkGuide } from './network-guide.js';
 import { installMailServers } from './mail-server-installers.js';
+import { hmail } from './bundled-hmail.js';
+import { installBundledAdmin } from './bundled-admin.js';
 
 const publicPath = name => fileURLToPath(new URL('./public/' + name, import.meta.url));
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 256 * 1024, files: 1, fields: 20, parts: 22, fieldSize: 4096 } }).single('logo');
@@ -16,25 +18,31 @@ const connectionKeys = ['bind', 'port', 'origin', 'imapHost', 'imapPort', 'imapM
 
 export function installAdmin(app, api) {
   const { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage } = api;
-  installMailServers(app, { requireAdmin, sendPage });
+  const bundled = config.mode === 'bundled-hmail';
+  if (!bundled) installMailServers(app, { requireAdmin, sendPage });
   app.use('/previews', express.static(publicPath('previews'), { index: false }));
   app.get('/appearance.css', (req, res) => res.sendFile(publicPath('appearance.css')));
   function form(req) {
     return '<section class="card admin-auth"><form class="stack" action="/admin/login" method="post">' + csrfInput(req) +
-      '<label>Administrator username<input name="username" autocomplete="username" required></label>' +
+      (bundled ? '<p>Use the hMailServer Administrator password created by the installer.</p>' : '<label>Administrator username<input name="username" autocomplete="username" required></label>') +
       '<label>Password<input name="password" type="password" autocomplete="current-password" required></label><div><button>Log in</button></div></form></section>';
   }
   app.get('/admin/login', (req, res) => req.session.admin ? res.redirect('/admin') : sendPage(req, res, 'Administrator login', form(req)));
   app.post('/admin/login', checkCsrf, loginLimit, async (req, res) => {
-    if (!await checkPassword(config.admin, req.body.username, req.body.password)) {
+    let valid = false;
+    if (bundled) {
+      try { await hmail('ping', String(req.body.password || '')); valid = true; } catch { /* Use the same error for an invalid password or unavailable COM service. */ }
+    } else valid = await checkPassword(config.admin, req.body.username, req.body.password);
+    if (!valid) {
       countFail(req);
       return sendPage(req, res, 'Administrator login', form(req), 'Error: Check your login details.', 401);
     }
     clearFail(req);
     req.session.admin = true;
+    if (bundled) req.session.adminPassword = String(req.body.password);
     res.redirect('/admin');
   });
-  app.post('/admin/logout', checkCsrf, (req, res) => { delete req.session.admin; res.redirect('/mail/login'); });
+  app.post('/admin/logout', checkCsrf, (req, res) => { delete req.session.admin; delete req.session.adminPassword; res.redirect('/mail/login'); });
   app.get('/source', (req, res) => res.redirect(config.sourceUrl));
   app.get('/site-logo', (req, res) => {
     res.set('Cache-Control', 'no-cache');
@@ -44,7 +52,7 @@ export function installAdmin(app, api) {
   app.get('/brand.css', (req, res) => res.set('Cache-Control', 'no-cache').type('css').send(themeCss(config.theme, config.accent)));
 
   function sections(active) {
-    const links = [['settings', '/admin', 'Connection settings'], ['appearance', '/admin/appearance', 'Appearance'], ['network', '/admin/network', 'Router and DNS'], ['servers', '/admin/mail-servers', 'Install a mail server']];
+    const links = [['settings', '/admin', 'Connection settings'], ...(bundled ? [['hmail', '/admin/hmail', 'Domains and mailboxes']] : []), ['appearance', '/admin/appearance', 'Appearance'], ['network', '/admin/network', 'Router and DNS'], ...(!bundled ? [['servers', '/admin/mail-servers', 'Install a mail server']] : [])];
     return '<nav class="admin-nav" aria-label="Administration">' + links.map(([id, href, label]) => '<a href="' + href + '"' + (id === active ? ' aria-current="page"' : '') + '>' + label + '</a>').join('') + '</nav>';
   }
   function field(value, label, key, type = 'text') {
@@ -54,12 +62,12 @@ export function installAdmin(app, api) {
     return '<label>' + label + '<select name="' + key + '">' + options.map(([id, text]) => '<option value="' + id + '"' + (value[key] === id ? ' selected' : '') + '>' + text + '</option>').join('') + '</select></label>';
   }
   function settingsForm(req, value) {
-    const mode = [['tls', 'Implicit TLS'], ['starttls', 'Require STARTTLS']];
+    const mode = [...(bundled ? [['plain', 'Local loopback only']] : []), ['tls', 'Implicit TLS'], ['starttls', 'Require STARTTLS']];
     return sections('settings') + '<form class="stack connection-form" method="post" action="/admin/settings">' + csrfInput(req) +
       '<section class="card stack"><h2>Mail servers</h2><p>Use the endpoints that accept your users’ full email addresses and mailbox passwords.</p>' +
       '<div class="endpoint-row">' + field(value, 'IMAP host', 'imapHost') + field(value, 'IMAP port', 'imapPort', 'number') + select(value, 'IMAP security', 'imapMode', mode) + '</div>' +
       '<div class="endpoint-row">' + field(value, 'SMTP host', 'smtpHost') + field(value, 'SMTP port', 'smtpPort', 'number') + select(value, 'SMTP security', 'smtpMode', mode) + '</div></section>' +
-      '<section class="card stack"><h2>Web server</h2><div class="endpoint-row">' + field(value, 'Listen address', 'bind') + field(value, 'Web port', 'port', 'number') + '</div>' + field(value, 'Public origin', 'origin', 'url') +
+      '<section class="card stack"><h2>Web server</h2><div class="endpoint-row">' + (bundled ? '<label>Listen address<input name="bind" value="127.0.0.1" readonly></label>' : field(value, 'Listen address', 'bind')) + field(value, 'Web port', 'port', 'number') + '</div>' + field(value, 'Public origin', 'origin', 'url') +
       '<a href="/admin/network">View router ports and DNS records for this setup</a></section><div><button>Save settings</button></div><p>Restart webmail to apply connection changes.</p></form>' +
       '<form method="post" action="/admin/logout">' + csrfInput(req) + '<button class="secondary">Log out</button></form>';
   }
@@ -101,4 +109,5 @@ export function installAdmin(app, api) {
     res.redirect(appearance ? '/admin/appearance?saved=1' : '/admin?saved=1');
   }
   app.post(['/admin/settings', '/admin/appearance'], requireAdmin, upload, checkCsrf, save);
+  if (bundled) installBundledAdmin(app, api);
 }

@@ -45,6 +45,12 @@ Open the public origin to sign in to a mailbox. Open `/admin` to manage the inst
 
 Each mailbox signs in with its full email address and mailbox password. The same credentials must work for IMAP and SMTP. Use an app password if your provider requires one. Providers that require OAuth exclusively need a different authentication integration.
 
+### Bundled with hMailServer
+
+The Kinode hMailServer fork can ship Kinode Mail in the same installer. Its service starts `bundled-start.js` with `KINODE_MAIL_BUNDLED_HMAIL=1` and a restricted, writable `MAIL_DATA_DIR`. On a fresh installation, it listens only on `127.0.0.1:8080` and opens `/setup` in the local browser. `KINODE_MAIL_SETUP_PORT` can change that setup port. Setup verifies the native hMailServer **Administrator** password and lets you add an initial domain and mailbox, or leave those blank to use existing ones. It also sets the webmail port, origin, and local IMAP/SMTP endpoints. The service then starts normal webmail in the same process.
+
+The native Administrator account is the only web administration identity in bundled mode. Its password stays in the active server session for admin actions and is never saved to Kinode Mail's config or a browser cookie. Open **Administration → Domains and mailboxes** to add domains and mailboxes, change mailbox passwords, or remove mailboxes. Removing a mailbox deletes its stored messages. Standalone Kinode Mail continues to use its own terminal setup and web administrator account.
+
 ## Install a mail server
 
 Administrators can open **Mail server installation** from `/admin` and download a launcher for the machine that will host their mailboxes. The same scripts ship in the `installers/` directory. A separate mail host lets Kinode Mail share an existing HTTPS port through a reverse proxy.

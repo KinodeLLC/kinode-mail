@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "start": "node server.js",
+    "start:bundled": "node bundled-start.js",
+    "selftest:bundled": "node bundled-selftest.js",
     "setup": "node setup.js",
     "test": "node --test test/*.test.js"
   },
