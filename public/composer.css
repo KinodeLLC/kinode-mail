@@ -1,11 +1,14 @@
 .compose-header{padding-top:22px;padding-bottom:18px;background:#20252b}
 .compose-header .reader-kicker{margin-bottom:6px}
+.mail-columns{grid-template-rows:minmax(0,1fr)}
 .reader-pane:has(.compose-form){display:flex;flex-direction:column;overflow:hidden}
 .reader-pane:has(.compose-form) .compose-header{flex:none}
 .compose-form{padding:0 32px 20px;min-height:0;flex:1;display:flex;flex-direction:column;overflow-x:hidden;overflow-y:auto}
 .compose-actions-top{border-top:0;border-bottom:1px solid #404852;padding:12px 0;margin-bottom:9px;gap:8px}
 .compose-actions-top .tool-button{border:1px solid transparent}
 .compose-actions-top .tool-button:hover{border-color:#53606e}
+.compose-autosave-status{margin-left:auto;color:#a9b6c3;font-size:12px;white-space:nowrap}
+.compose-autosave-status[data-error="true"]{color:#ff9fa1}
 .compose-line{min-height:47px}
 .compose-line span{width:60px;color:#b9c5d1;font-weight:650}
 .compose-line input{font-size:14px}

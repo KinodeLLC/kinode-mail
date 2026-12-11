@@ -2,9 +2,13 @@
 
 Self-hosted webmail for an existing IMAP and SMTP service. It includes an inbox that updates automatically, a themed message reader, attachments, signatures, multiple mailbox sessions, and sign-in with a passkey or hardware security key.
 
-![A fictional team's inbox with a message open in the dark reading pane](docs/screenshots/inbox.png)
+## Screenshots
 
-The screenshots use a local demo installation with fictional accounts and messages.
+These screenshots use a local demo installation with fictional accounts and messages.
+
+| Inbox | Composer | Administration |
+| --- | --- | --- |
+| ![Inbox with a message open](docs/screenshots/inbox.png) | ![Draft with recipients and formatting controls](docs/screenshots/compose.png) | ![Mail server settings](docs/screenshots/administration.png) |
 
 ## Install
 
@@ -30,8 +34,6 @@ npm start
 Setup runs in the local terminal. It asks for the listen address, web port, public origin, mail endpoints, site name, and initial administrator credentials. The password prompt hides your input. The initial configuration can only be created once. There is no default administrator password.
 
 Open the public origin to sign in to a mailbox. Open `/admin` to manage the installation. **Connection settings** controls the mail endpoints, web address, and port. Restart webmail after changing those settings. **Appearance** lets you choose any of 10 mail colors and 10 login layouts, upload a PNG logo, and set your accent or source link. Appearance settings take effect on the next page load. [View the theme and login gallery](docs/appearance.md).
-
-![Administration settings for a demo installation using its own mail servers](docs/screenshots/administration.png)
 
 | Setting | Example | Use |
 | --- | --- | --- |
@@ -93,9 +95,8 @@ State defaults to `data/` in the installed application directory. To store it el
 
 Use the **⋯** menu beside a folder to mark its messages as read, move them to Trash, or empty Trash permanently. [Using folder actions](docs/folder-actions.md)
 
-![A draft message in the demo mailbox with recipients, subject, and formatting controls](docs/screenshots/compose.png)
-
 - The active mailbox list checks for new mail every 15 seconds while visible and when the tab regains focus. It preserves the open message and selection.
+- The composer keeps long messages in a scrollable editor. Rich text, recipients, and attachment changes save to Drafts three seconds after the last edit. **Save draft** and **Send** are also available at any time.
 - Message backgrounds follow the reading pane. External HTTPS images load by default. Opening a message can contact its sender's image host. The message's **Hide images** control disables those requests for that view.
 - Incoming spam classification belongs to the delivery service. Enable that provider’s spam filtering and delivery to its Junk folder. Webmail recognizes IMAP SPECIAL-USE folders, including `\Junk`, and exposes a Junk action for manual filing. Standard folder names are used when a provider supplies no roles.
 - To register a passkey or hardware key, sign in with the mailbox password, open **Settings**, and register the device at the configured public origin. To use it again, enter the mailbox address and choose **Use a passkey or security key**. The server stores the credential’s public key and an encrypted mailbox password so it can open IMAP and SMTP connections. After changing the mailbox password, log in with the new password. Changing mail servers requires mailbox password sign-in again.

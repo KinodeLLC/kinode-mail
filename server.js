@@ -27,14 +27,14 @@ const sessions = new Map();
 const failed = new Map();
 const SESSION_MS = 30 * 60 * 1000;
 const addressRe = /^[a-z0-9][a-z0-9._+-]{0,63}@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
-const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024, files: 3, fields: 20, fieldSize: 100000, parts: 24 } }).array('attachments', 3);
+const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024, files: 3, fields: 20, fieldSize: 2 * 1024 * 1024, parts: 24 } }).array('attachments', 3);
 const mailboxSettingsDir = path.join(dataDir, 'mailbox-settings');
 
 app.set('trust proxy', 'loopback');
 app.disable('x-powered-by');
 app.use(helmet({ contentSecurityPolicy: { directives: { defaultSrc: ["'self'"], styleSrc: ["'self'", "'unsafe-inline'"], scriptSrc: ["'self'"], imgSrc: ["'self'", 'data:'], frameSrc: ["'self'"], objectSrc: ["'none'"], frameAncestors: ["'none'"] } } }));
 app.use(express.urlencoded({ extended: false, limit: '32kb' }));
-app.use(express.json({ limit: '256kb' }));
+app.use(express.json({ limit: '4mb' }));
 app.use('/app.css', express.static(path.join(here, 'public', 'app.css'), { maxAge: 0 }));
 app.use('/composer.css', express.static(path.join(here, 'public', 'composer.css'), { maxAge: 0 }));
 app.use('/composer.js', express.static(path.join(here, 'public', 'composer.js'), { maxAge: 0 }));
@@ -378,16 +378,30 @@ async function folderData(mail, folder) {
 }
 function cleanComposeHtml(html) {
   return sanitizeHtml(String(html || ''), {
-    allowedTags: ['p', 'div', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'ul', 'ol', 'li', 'blockquote', 'a', 'span'],
-    allowedAttributes: { a: ['href'] },
-    allowedSchemes: ['https', 'http', 'mailto']
+    allowedTags: ['p', 'div', 'br', 'strong', 'b', 'em', 'i', 'u', 's', 'ul', 'ol', 'li', 'blockquote', 'a', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'pre', 'code', 'hr'],
+    allowedAttributes: { a: ['href'], '*': ['style'] },
+    allowedSchemes: ['https', 'http', 'mailto'],
+    allowedStyles: { '*': {
+      'font-weight': [/^(?:normal|bold|[1-9]00)$/i],
+      'font-size': [/^(?:[8-9]|[1-3][0-9]|4[0-8])px$/i],
+      'font-family': [/^[a-z0-9"',\s-]{1,160}$/i],
+      'font-style': [/^(?:normal|italic)$/i],
+      'text-decoration': [/^(?:none|underline|line-through)$/i],
+      'text-align': [/^(?:left|center|right|justify)$/i],
+      'margin-top': [/^\d{1,2}px$/],
+      'margin-right': [/^\d{1,2}px$/],
+      'margin-bottom': [/^\d{1,2}px$/],
+      'margin-left': [/^\d{1,2}px$/],
+      'color': [/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i, /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/i],
+      'background-color': [/^#[0-9a-f]{3}(?:[0-9a-f]{3})?$/i, /^rgb\(\s*\d{1,3}\s*,\s*\d{1,3}\s*\)$/i]
+    } }
   });
 }
 function composeView(req, folder, compose) {
   const existing = (compose.attachments || []).map((a, i) => `<label class="compose-file"><input type="checkbox" name="keepAttachment" value="${i}" checked><span>${icon('attach', 16)} ${esc(a.filename || `Attachment ${i + 1}`)}</span><small>${Math.ceil(a.size / 1024)} KB</small></label>`).join('');
   return `<div class="reader-top compose-header"><div><p class="reader-kicker">${compose.draftUid ? 'Saved draft' : 'New message'}</p><h2>${compose.draftUid ? 'Edit draft' : 'Compose'}</h2></div></div>
     <form class="compose-form" method="post" action="/mail/send" enctype="multipart/form-data" data-composer>${csrfInput(req)}<input type="hidden" name="draftUid" value="${esc(compose.draftUid || '')}"><input type="hidden" name="forwardFolder" value="${esc(compose.forwardFolder || '')}"><input type="hidden" name="forwardUid" value="${esc(compose.forwardUid || '')}"><input type="hidden" name="bodyText"><input type="hidden" name="bodyHtml">
-      <div class="compose-actions compose-actions-top"><button class="primary-action" type="submit">${icon('sent', 17)} Send</button><button class="tool-button" type="submit" formaction="/mail/draft">Save draft</button>${compose.draftUid ? `<button class="tool-button danger-tool" type="submit" formaction="/mail/draft/discard">Discard draft</button>` : `<a class="tool-button" href="/mail?folder=${url(folder)}">Discard</a>`}</div>
+      <div class="compose-actions compose-actions-top"><button class="primary-action" type="submit">${icon('sent', 17)} Send</button><button class="tool-button" type="submit" formaction="/mail/draft">Save draft</button><button class="tool-button danger-tool" type="submit" formaction="/mail/draft/discard" data-discard-draft>${compose.draftUid ? 'Discard draft' : 'Discard'}</button><span class="compose-autosave-status" role="status" aria-live="polite" data-autosave-status>${compose.draftUid ? 'Draft saved' : ''}</span></div>
       <div class="compose-line"><span>From</span><strong>${esc(req.session.mail.address)}</strong></div>
       <label class="compose-line"><span>To</span><input name="to" type="text" autocomplete="off" value="${esc(compose.to || '')}" placeholder="name@example.com"></label>
       <label class="compose-line"><span>Cc</span><input name="cc" type="text" autocomplete="off" value="${esc(compose.cc || '')}" placeholder="Add carbon copy recipients"></label>
@@ -529,7 +543,7 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, mailS
   }
   const notice = req.query.message ? `<div class="mail-notice">${esc(String(req.query.message).slice(0, 180))}</div>` : '';
   const toolbar = ribbonChrome(req, folder, data, selected);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261207-ribbon"><link rel="stylesheet" href="/accounts.css?v=20261126-logincompact1"><link rel="stylesheet" href="/mail-list.css?v=20261127-folders">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll1">' : ''}<link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${folderActionControls(req, trashPath)}${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261207-ribbon" defer></script><script src="/accounts.js?v=20261126-logincompact1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script>${compose ? '<script src="/composer.js?v=20261126-logincompact1" defer></script>' : ''}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261126-logincompact1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261207-ribbon"><link rel="stylesheet" href="/accounts.css?v=20261126-logincompact1"><link rel="stylesheet" href="/mail-list.css?v=20261127-folders">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${folderActionControls(req, trashPath)}${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261207-ribbon" defer></script><script src="/accounts.js?v=20261126-logincompact1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}</body></html>`;
 }
 app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX'); const data = await folderData(req.session.mail, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
 app.get('/mail/list-updates', requireMailJson, async (req, res) => {
@@ -611,7 +625,7 @@ app.get('/mail/compose', requireMail, async (req, res) => {
   if (req.query.draft) {
     if (!Number.isSafeInteger(draftUid) || draftUid < 1) throw new Error('Invalid draft');
     const draft = await getParsed(req.session.mail, 'Drafts', draftUid);
-    Object.assign(compose, { draftUid, to: (draft.to?.value || []).map(a => a.address).join(', '), cc: (draft.cc?.value || []).map(a => a.address).join(', '), bcc: (draft.bcc?.value || []).map(a => a.address).join(', '), subject: draft.subject || '', text: draft.text || '', html: draft.html || '', attachments: draft.attachments });
+    Object.assign(compose, { draftUid, to: draftAddressText(draft, 'to'), cc: draftAddressText(draft, 'cc'), bcc: draftAddressText(draft, 'bcc'), subject: draft.subject || '', text: draft.text || '', html: draft.html || '', attachments: draft.attachments });
   } else if (['reply', 'replyall', 'forward'].includes(req.query.mode)) {
     const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
     if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
@@ -638,12 +652,20 @@ app.get('/mail/compose', requireMail, async (req, res) => {
   res.type('html').send(mailWorkspace(req, 'INBOX', data, null, compose));
 });
 function parseRecipients(value) { return String(value || '').split(/[;,]/).map(s => s.trim().toLowerCase()).filter(Boolean); }
+function draftAddressText(draft, field) {
+  const encoded = draft.headers?.get(`x-kinode-draft-${field}`);
+  if (typeof encoded === 'string') {
+    try { return Buffer.from(encoded, 'base64').toString('utf8'); } catch { /* Older drafts use standard address headers. */ }
+  }
+  return (draft[field]?.value || []).map(a => a.address).filter(Boolean).join(', ');
+}
 async function composeMessage(req, requireComplete) {
-  const to = parseRecipients(req.body.to), cc = parseRecipients(req.body.cc), bcc = parseRecipients(req.body.bcc);
+  const addressFields = ['to', 'cc', 'bcc'].map(field => String(req.body[field] || ''));
+  const to = parseRecipients(addressFields[0]), cc = parseRecipients(addressFields[1]), bcc = parseRecipients(addressFields[2]);
   const recipients = [...new Set([...to, ...cc, ...bcc])];
   const subject = String(req.body.subject || ''), text = String(req.body.bodyText || ''), html = cleanComposeHtml(req.body.bodyHtml || '');
   const draftUid = req.body.draftUid ? Number(req.body.draftUid) : null;
-  if ((draftUid && (!Number.isSafeInteger(draftUid) || draftUid < 1)) || recipients.length > 20 || !recipients.every(validAddress) || subject.length > 300 || text.length > 30000 || html.length > 60000 || (requireComplete && (!recipients.length || !text.trim()))) throw new Error('Check recipient addresses and message length');
+  if ((draftUid && (!Number.isSafeInteger(draftUid) || draftUid < 1)) || addressFields.some(value => value.length > 2000) || recipients.length > 20 || (requireComplete && (!recipients.every(validAddress) || !recipients.length || !text.trim())) || subject.length > 300 || text.length > 1000000 || html.length > 1500000) throw new Error('Check recipient addresses and message length');
   let attachments = (req.files || []).map(file => ({ filename: path.basename(file.originalname).slice(0, 180), content: file.buffer, contentType: file.mimetype }));
   if (draftUid || req.body.forwardUid) {
     const sourceUid = draftUid || Number(req.body.forwardUid);
@@ -654,10 +676,12 @@ async function composeMessage(req, requireComplete) {
     attachments = [...draft.attachments.filter((a, i) => keep.has(i)).map(a => ({ filename: a.filename, content: a.content, contentType: a.contentType })), ...attachments];
   }
   if (attachments.length > 3 || attachments.reduce((total, a) => total + a.content.length, 0) > 12 * 1024 * 1024) throw new Error('Attachments exceed the 3-file, 12 MB total limit');
-  const compiled = new MailComposer({ from: req.session.mail.address, to: to.join(', '), cc: cc.join(', '), bcc: bcc.join(', '), subject, text, html: html || undefined, attachments, disableFileAccess: true, disableUrlAccess: true }).compile();
+  const draftHeaders = requireComplete ? undefined : Object.fromEntries(['to', 'cc', 'bcc'].map((field, index) => [`X-Kinode-Draft-${field}`, Buffer.from(addressFields[index], 'utf8').toString('base64')]));
+  const messageId = `<${randomBytes(16).toString('hex')}@${req.session.mail.address.split('@')[1]}>`;
+  const compiled = new MailComposer({ from: req.session.mail.address, to: to.filter(validAddress).join(', '), cc: cc.filter(validAddress).join(', '), bcc: bcc.filter(validAddress).join(', '), subject, text, html: html || undefined, attachments, headers: draftHeaders, messageId, disableFileAccess: true, disableUrlAccess: true }).compile();
   compiled.keepBcc = !requireComplete;
   const raw = await compiled.build();
-  return { raw, recipients, draftUid };
+  return { raw, recipients, draftUid, messageId };
 }
 app.post('/mail/send', requireMail, upload, checkCsrf, async (req, res) => {
   const { raw, recipients, draftUid } = await composeMessage(req, true);
@@ -677,6 +701,39 @@ app.post('/mail/draft', requireMail, upload, checkCsrf, async (req, res) => {
     if (draftUid) { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(draftUid), { uid: true }); } finally { lock.release(); } }
   });
   res.redirect('/mail?folder=Drafts&message=' + url('Draft saved'));
+});
+function uploadAutosave(req, res, next) {
+  upload(req, res, error => {
+    if (error) return res.status(400).json({ error: 'Message or attachments exceed the size limit.' });
+    next();
+  });
+}
+app.post('/mail/draft/autosave', requireMailJson, uploadAutosave, checkJsonCsrf, async (req, res) => {
+  try {
+    const { raw, draftUid, messageId } = await composeMessage(req, false);
+    const uid = await withImap(req.session.mail, async client => {
+      await ensureFolders(client);
+      const saved = await client.append('Drafts', raw, ['\\Draft', '\\Seen']);
+      const lock = await client.getMailboxLock('Drafts');
+      try {
+        const matches = saved?.uid ? [Number(saved.uid)] : await client.search({ header: { 'Message-ID': messageId } }, { uid: true });
+        const nextUid = Math.max(...(matches || []));
+        if (!Number.isSafeInteger(nextUid) || nextUid < 1) throw new Error('Draft saved without a trackable UID');
+        if (draftUid && draftUid !== nextUid) {
+          try { await client.messageDelete(String(draftUid), { uid: true }); }
+          catch (error) { console.error('Could not remove prior draft:', error?.message || error); }
+        }
+        return nextUid;
+      } finally {
+        lock.release();
+      }
+    });
+    res.json({ uid });
+  } catch (error) {
+    const validation = /^(Check recipient|Invalid source|Message not found|Attachments exceed)/.test(error?.message || '');
+    if (!validation) console.error('Draft autosave failed:', error?.message || error);
+    res.status(validation ? 400 : 500).json({ error: validation ? error.message : 'Could not save draft. Try again.' });
+  }
 });
 app.post('/mail/draft/discard', requireMail, upload, checkCsrf, async (req, res) => {
   const uid = Number(req.body.draftUid);
