@@ -67,7 +67,10 @@ if (await exists()) {
   app.get('/health', (req, res) => res.json({ ok: true, phase: 'setup' }));
   app.get('/health/hmail', async (req, res) => {
     try { await hmail('probe', ''); res.json({ ok: true }); }
-    catch { res.status(503).json({ ok: false }); }
+    catch (error) {
+      console.error('hMailServer COM probe failed:', error.message);
+      res.status(503).json({ ok: false });
+    }
   });
   app.get('/site-logo', (req, res) => res.type('svg').send('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48"><rect width="48" height="48" rx="11" fill="#151515"/><path d="M14 12v24m20-24L22 24l12 12" fill="none" stroke="#ff8800" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></svg>'));
   app.get('/', (req, res) => res.redirect('/setup'));
