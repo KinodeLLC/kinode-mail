@@ -502,7 +502,8 @@ function listSnapshot(req, folder, data, query, selectedUid) {
     const hue = [...sender].reduce((n, c) => n + c.charCodeAt(0), 0) % 360;
     const sourceFolder = m.sourceFolder || folder;
     const flagged = m.flags?.has('\\Flagged');
-    list.push(`<div class="message-item"><input class="message-select" type="checkbox" name="item" value="${esc(url(sourceFolder) + ':' + m.uid)}" form="bulk-form" data-message-select aria-label="Select ${esc(m.envelope?.subject || 'message')} from ${esc(sender)}"><form class="row-star" method="post" action="/mail/action">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(sourceFolder)}"><input type="hidden" name="uid" value="${m.uid}"><button name="action" value="${flagged ? 'unflag' : 'flag'}" title="${flagged ? 'Remove star' : 'Star message'}" aria-label="${flagged ? 'Remove star' : 'Star message'}" class="${flagged ? 'is-starred' : ''}">${icon('star', 17)}</button></form><a class="message-row${m.uid === selectedUid && sourceFolder === folder ? ' selected' : ''}${m.flags?.has('\\Seen') ? '' : ' unread'}" href="/mail/message?folder=${url(sourceFolder)}&uid=${m.uid}${query ? `&q=${url(query)}` : ''}"><span class="avatar" style="--avatar-hue:${hue}">${esc(initials)}</span><span class="message-copy"><span class="message-top"><strong>${esc(sender)}</strong><time>${esc(shortDate(m.internalDate || Date.now()))}</time></span><span class="message-subject">${esc(m.envelope?.subject || '(no subject)')}</span><span class="message-preview">${esc(from.address || 'Message') }</span></span></a></div>`);
+    const messageHref = sourceFolder.toLowerCase() === 'drafts' ? `/mail/compose?draft=${m.uid}` : `/mail/message?folder=${url(sourceFolder)}&uid=${m.uid}${query ? `&q=${url(query)}` : ''}`;
+    list.push(`<div class="message-item"><input class="message-select" type="checkbox" name="item" value="${esc(url(sourceFolder) + ':' + m.uid)}" form="bulk-form" data-message-select aria-label="Select ${esc(m.envelope?.subject || 'message')} from ${esc(sender)}"><form class="row-star" method="post" action="/mail/action">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(sourceFolder)}"><input type="hidden" name="uid" value="${m.uid}"><button name="action" value="${flagged ? 'unflag' : 'flag'}" title="${flagged ? 'Remove star' : 'Star message'}" aria-label="${flagged ? 'Remove star' : 'Star message'}" class="${flagged ? 'is-starred' : ''}">${icon('star', 17)}</button></form><a class="message-row${m.uid === selectedUid && sourceFolder === folder ? ' selected' : ''}${m.flags?.has('\\Seen') ? '' : ' unread'}" href="${messageHref}"><span class="avatar" style="--avatar-hue:${hue}">${esc(initials)}</span><span class="message-copy"><span class="message-top"><strong>${esc(sender)}</strong><time>${esc(shortDate(m.internalDate || Date.now()))}</time></span><span class="message-subject">${esc(m.envelope?.subject || '(no subject)')}</span><span class="message-preview">${esc(from.address || 'Message') }</span></span></a></div>`);
   }
   const rows = list.join('') || `<div class="list-empty">${query ? 'No recent messages match your search.' : 'Nothing in this folder yet.'}</div>`;
   const count = query ? `${messages.length} matching recent messages` : `${data.count} messages`;
@@ -594,6 +595,7 @@ async function getParsed(mail, folder, uid) {
 app.get('/mail/message', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
   if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
+  if (folder.toLowerCase() === 'drafts') return res.redirect(`/mail/compose?draft=${uid}`);
   const m = await getParsed(req.session.mail, folder, uid);
   const data = await folderData(req.session.mail, folder);
   res.type('html').send(mailWorkspace(req, folder, data, { uid, mail: m }));
@@ -668,8 +670,9 @@ app.get('/mail/compose', requireMail, async (req, res) => {
       compose.text = `\n\n--\n${signature}\n` + compose.text;
     }
   }
-  const data = await folderData(req.session.mail, 'INBOX');
-  res.type('html').send(mailWorkspace(req, 'INBOX', data, null, compose));
+  const folder = req.query.draft ? 'Drafts' : 'INBOX';
+  const data = await folderData(req.session.mail, folder);
+  res.type('html').send(mailWorkspace(req, folder, data, null, compose));
 });
 function parseRecipients(value) { return String(value || '').split(/[;,]/).map(s => s.trim().toLowerCase()).filter(Boolean); }
 function draftAddressText(draft, field) {
