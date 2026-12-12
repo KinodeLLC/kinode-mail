@@ -11,7 +11,9 @@
 .account-popover-head button{border:0;background:transparent;color:#adb8c5;font-size:24px;line-height:1;width:28px;height:28px}
 .account-popover-head button:hover{color:#fff}
 .account-current{display:flex;align-items:center;gap:12px;padding:16px 12px;margin-bottom:8px;background:#13171d;border:1px solid #48525f;border-radius:11px;min-width:0}
-.account-current>span:last-child,.account-row>span:nth-child(2){display:grid;gap:3px;min-width:0;text-align:left}
+.account-current .account-copy,.account-row>span:nth-child(2){display:grid;gap:3px;min-width:0;flex:1;text-align:left}
+.account-unread{display:inline-flex;align-items:center;justify-content:center;min-width:25px;height:22px;padding:0 6px;margin-left:auto;border:1px solid var(--accent-border,#92520e);border-radius:11px;background:var(--accent-tint,#60370d);color:var(--accent);font-size:11px;font-weight:800;line-height:1;flex:none}
+.account-unread[hidden]{display:none}
 .account-current strong,.account-row strong{font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .account-current small,.account-row small{font-size:11px;color:#a8b4c1}
 .account-list{display:grid;gap:3px}

@@ -63,6 +63,39 @@ renderRemembered();
 
 const accountMenu = document.querySelector('.account-switcher');
 if (accountMenu) {
+  let checkingUnread = false;
+  let unreadStopped = false;
+  async function refreshAccountUnread() {
+    if (!accountMenu.open || document.hidden || !currentAddress || checkingUnread || unreadStopped) return;
+    checkingUnread = true;
+    try {
+      const response = await fetch('/mail/account-unread', {
+        headers: { 'X-Kinode-Mailbox': encodeURIComponent(currentAddress) },
+        cache: 'no-store',
+        signal: AbortSignal.timeout(20000)
+      });
+      if (response.status === 401 || response.status === 409) { unreadStopped = true; return; }
+      if (!response.ok) return;
+      const { counts } = await response.json();
+      for (const badge of accountMenu.querySelectorAll('[data-account-unread]')) {
+        const count = counts?.[badge.dataset.accountUnread];
+        if (count === undefined) continue;
+        if (count === null || !Number.isSafeInteger(count) || count < 0) {
+          badge.hidden = true;
+          badge.textContent = '';
+          badge.removeAttribute('aria-label');
+          continue;
+        }
+        badge.hidden = count === 0;
+        badge.textContent = count > 99 ? '99+' : String(count);
+        badge.setAttribute('aria-label', `${count} unread ${count === 1 ? 'message' : 'messages'}`);
+      }
+    } catch { /* A later check retries a temporary mailbox connection error. */ }
+    finally { checkingUnread = false; }
+  }
+  accountMenu.addEventListener('toggle', refreshAccountUnread);
+  document.addEventListener('visibilitychange', refreshAccountUnread);
+  setInterval(refreshAccountUnread, 30000);
   accountMenu.querySelector('[data-close-account]')?.addEventListener('click', () => { accountMenu.open = false; });
   document.addEventListener('click', event => { if (!accountMenu.contains(event.target)) accountMenu.open = false; });
   document.addEventListener('keydown', event => { if (event.key === 'Escape') accountMenu.open = false; });
