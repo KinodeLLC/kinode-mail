@@ -49,6 +49,7 @@ app.use('/ribbon.js', express.static(path.join(here, 'public', 'ribbon.js'), { m
 app.use('/accounts.css', express.static(path.join(here, 'public', 'accounts.css'), { maxAge: 0 }));
 app.use('/accounts.js', express.static(path.join(here, 'public', 'accounts.js'), { maxAge: 0 }));
 app.use('/mail-list.css', express.static(path.join(here, 'public', 'mail-list.css'), { maxAge: 0 }));
+app.use('/message-view.css', express.static(path.join(here, 'public', 'message-view.css'), { maxAge: 0 }));
 app.use('/mail-list.js', express.static(path.join(here, 'public', 'mail-list.js'), { maxAge: 0 }));
 app.use('/mail-alerts.js', express.static(path.join(here, 'public', 'mail-alerts.js'), { maxAge: 0 }));
 app.use('/folder-actions.js', express.static(path.join(here, 'public', 'folder-actions.js'), { maxAge: 0 }));
