@@ -15,6 +15,7 @@ import { hmail } from './bundled-hmail.js';
 import { loginDesigns, resolveLoginDesign } from './login-designs.js';
 import { dataDir, readConfig, transportSettings } from './config.js';
 import { readerColors } from './themes.js';
+import { renderMessageHtml } from './message-render.js';
 import { folderClient } from './folders.js';
 import { installFolderActions, localHmailEmpty, trashFolder } from './folder-actions.js';
 import { networkInterfaces } from 'node:os';
@@ -565,7 +566,7 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, mailS
   }
   const notice = req.query.message ? `<div class="mail-notice">${esc(String(req.query.message).slice(0, 180))}</div>` : '';
   const toolbar = ribbonChrome(req, folder, data, selected);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261212-inboxscroll1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261207-ribbon"><link rel="stylesheet" href="/accounts.css?v=20261126-logincompact1"><link rel="stylesheet" href="/mail-list.css?v=20261127-folders">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${folderActionControls(req, trashPath)}${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261207-ribbon" defer></script><script src="/accounts.js?v=20261126-logincompact1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script><script src="/mail-alerts.js?v=20261212-arrival1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261212-inboxscroll1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261207-ribbon"><link rel="stylesheet" href="/accounts.css?v=20261126-logincompact1"><link rel="stylesheet" href="/mail-list.css?v=20261212-unreaddot1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${folderActionControls(req, trashPath)}${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261207-ribbon" defer></script><script src="/accounts.js?v=20261126-logincompact1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script><script src="/mail-alerts.js?v=20261212-arrival1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}</body></html>`;
 }
 app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX'); const data = await folderData(req.session.mail, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
 app.get('/mail/inbox-status', requireMailJson, async (req, res) => {
@@ -612,33 +613,13 @@ app.get('/mail/render', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
   if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
   const m = await getParsed(req.session.mail, folder, uid);
-  let html = m.html || `<pre>${esc(m.text || '')}</pre>`;
-  for (const attachment of m.attachments) {
-    if (attachment.contentId && attachment.size < 1000000 && attachment.contentType.startsWith('image/')) {
-      const cid = attachment.contentId.replace(/[<>]/g, '');
-      html = html.replaceAll(`cid:${cid}`, `data:${attachment.contentType};base64,${attachment.content.toString('base64')}`);
-    }
-  }
-  html = sanitizeHtml(html, {
-    allowedTags: [...sanitizeHtml.defaults.allowedTags, 'img', 'center'],
-    allowedAttributes: { '*': ['style', 'align', 'width', 'height'], a: ['href', 'target', 'rel'], img: ['src', 'alt', 'width', 'height', 'style'], td: ['colspan', 'rowspan'], th: ['colspan', 'rowspan'] },
-    allowedStyles: { '*': {
-      'text-align': [/^(left|right|center|justify)$/i],
-      'font-weight': [/^(bold|normal|[1-9]00)$/i],
-      'font-style': [/^(italic|normal)$/i],
-      'font-size': [/^[0-9.]+(?:px|em|rem|%)$/i],
-      'max-width': [/^[0-9.]+(?:px|em|rem|%)$/i],
-      'padding': [/^(?:[0-9.]+(?:px|em|rem|%)?\s*){1,4}$/i],
-      'margin': [/^(?:(?:auto|[0-9.]+(?:px|em|rem|%)?)\s*){1,4}$/i]
-    } },
-    allowedSchemesByTag: { img: ['https', 'data'] },
-    transformTags: { a: (tag, attribs) => ({ tagName: 'a', attribs: { ...attribs, target: '_blank', rel: 'noopener noreferrer' } }) }
-  });
+  const palette = readerColors(config.theme, config.accent, req.query.theme === 'light');
+  const rendered = renderMessageHtml(m, { dark: !palette.light });
+  const html = m.html ? rendered.body : `<pre>${esc(m.text || '')}</pre>`;
   res.removeHeader('X-Frame-Options');
   res.setHeader('Content-Security-Policy', `default-src 'none'; img-src data:${req.query.images === '0' ? '' : ' https:'}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`);
   res.setHeader('Referrer-Policy', 'no-referrer');
-  const palette = readerColors(config.theme, config.accent, req.query.theme === 'light');
-  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;color-scheme:${palette.light ? 'light' : 'dark'};background:transparent;color:${palette.text};font:15px/1.5 Arial,sans-serif;overflow-wrap:anywhere}body{padding:24px}table{max-width:100%}img{max-width:100%;height:auto}a{color:${palette.link}}</style></head><body>${html}</body></html>`);
+  res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;color-scheme:${palette.light ? 'light' : 'dark'};background:transparent;color:${palette.text};font:15px/1.5 Arial,sans-serif;overflow-wrap:anywhere}body{padding:24px}table{max-width:100%}img{max-width:100%}a{color:${palette.link}}</style>${rendered.styles}</head><body>${html}</body></html>`);
 });
 app.get('/mail/attachment', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid), index = Number(req.query.index);

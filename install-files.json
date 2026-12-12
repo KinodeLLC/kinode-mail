@@ -25,6 +25,7 @@
   "installers/Install-hMailServer.ps1",
   "login-designs.js",
   "mail-server-installers.js",
+  "message-render.js",
   "network-guide.js",
   "package-lock.json",
   "package.json",
