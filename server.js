@@ -18,6 +18,7 @@ import { readerColors } from './themes.js';
 import { renderMessageHtml } from './message-render.js';
 import { folderClient } from './folders.js';
 import { installFolderActions, localHmailEmpty, trashFolder } from './folder-actions.js';
+import { findSavedDraftUid } from './draft-uid.js';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -784,12 +785,10 @@ app.post('/mail/draft/autosave', requireMailJson, uploadAutosave, checkJsonCsrf,
     const { raw, draftUid, messageId } = await composeMessage(req, false);
     const uid = await withImap(req.session.mail, async client => {
       await ensureFolders(client);
-      const saved = await client.append('Drafts', raw, ['\\Draft', '\\Seen']);
       const lock = await client.getMailboxLock('Drafts');
       try {
-        const matches = saved?.uid ? [Number(saved.uid)] : await client.search({ header: { 'Message-ID': messageId } }, { uid: true });
-        const nextUid = Math.max(...(matches || []));
-        if (!Number.isSafeInteger(nextUid) || nextUid < 1) throw new Error('Draft saved without a trackable UID');
+        const saved = await client.append('Drafts', raw, ['\\Draft', '\\Seen']);
+        const nextUid = await findSavedDraftUid(client, saved, messageId);
         if (draftUid && draftUid !== nextUid) {
           try { await client.messageDelete(String(draftUid), { uid: true }); }
           catch (error) { console.error('Could not remove prior draft:', error?.message || error); }
