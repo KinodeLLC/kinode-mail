@@ -39,7 +39,9 @@ for (const button of document.querySelectorAll('[data-view-action]')) {
 for (const tab of document.querySelectorAll('[data-ribbon-tab]')) {
   tab.addEventListener('click', () => window.kinodeView?.set('ribbonTab', tab.dataset.ribbonTab));
 }
-document.querySelector('[data-print-message]')?.addEventListener('click', () => window.print());
+for (const button of document.querySelectorAll('[data-print-message]')) {
+  button.addEventListener('click', () => window.print());
+}
 
 const quickSteps = document.querySelector('.ribbon-quick');
 if (quickSteps) {
