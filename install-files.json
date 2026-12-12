@@ -39,6 +39,7 @@
   "public/login-designs.css",
   "public/login.css",
   "public/login.js",
+  "public/mail-alerts.js",
   "public/mail-list.css",
   "public/mail-list.js",
   "public/passkey-settings.js",
