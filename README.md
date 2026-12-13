@@ -20,7 +20,7 @@ cd kinode-mail
 node install.mjs
 ```
 
-The installer asks where to place the application. Choose a new or empty directory that your service account can read and write. To specify it directly, use `node install.mjs --dir "/path/to/kinode-mail"`. The installer copies the release files there and installs the locked npm dependencies. You can also run from the checkout with `npm ci --omit=dev --ignore-scripts`.
+The installer asks where to place the application. Choose a directory that does not exist yet under a parent directory other users cannot write. On Windows, the parent must already exist; the installer checks its permissions and grants access to the installing user, Administrators, and SYSTEM on the new directory. If a different account runs Kinode Mail, grant that account access to the application and use a separate private writable `MAIL_DATA_DIR`. To specify the destination directly, use `node install.mjs --dir "/path/to/kinode-mail"`. The installer copies the release files there and installs the locked npm dependencies. You can also run from the checkout with `npm ci --omit=dev --ignore-scripts`.
 
 ## First run
 
@@ -103,7 +103,7 @@ Use the **⋯** menu beside a folder to mark its messages as read, move them to 
 
 - The active mailbox list checks for new mail every 15 seconds while visible and when the tab regains focus. It preserves the open message and selection.
 - The composer keeps long messages in a scrollable editor. Rich text, recipients, and attachment changes save to Drafts three seconds after the last edit. **Save draft** and **Send** are also available at any time.
-- Message backgrounds follow the reading pane. External HTTPS images load by default. Opening a message can contact its sender's image host. The message's **Hide images** control disables those requests for that view.
+- Message backgrounds follow the reading pane. External HTTPS images stay blocked when you open a message. Use **Show images** for that message if you trust its sender; doing so contacts the image host and may reveal when and where you read it. Embedded images still display.
 - Incoming spam classification belongs to the delivery service. Enable that provider’s spam filtering and delivery to its Junk folder. Webmail recognizes IMAP SPECIAL-USE folders, including `\Junk`, and exposes a Junk action for manual filing. Standard folder names are used when a provider supplies no roles.
 - To register a passkey or hardware key, sign in with the mailbox password, open **Settings**, and register the device at the configured public origin. To use it again, enter the mailbox address and choose **Use a passkey or security key**. The server stores the credential’s public key and an encrypted mailbox password so it can open IMAP and SMTP connections. After changing the mailbox password, log in with the new password. Changing mail servers requires mailbox password sign-in again.
 

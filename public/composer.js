@@ -40,6 +40,7 @@ if (form) {
   function draftPayload() {
     const payload = new FormData();
     payload.set('csrf', form.elements.namedItem('csrf').value);
+    payload.set('mailbox', form.elements.namedItem('mailbox').value);
     payload.set('draftUid', draftUid.value);
     payload.set('forwardFolder', form.elements.namedItem('forwardFolder').value);
     payload.set('forwardUid', form.elements.namedItem('forwardUid').value);
