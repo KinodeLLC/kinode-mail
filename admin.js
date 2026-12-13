@@ -17,7 +17,7 @@ const appearanceKeys = ['name', 'theme', 'accentMode', 'accent', 'loginDesign', 
 const connectionKeys = ['bind', 'port', 'origin', 'imapHost', 'imapPort', 'imapMode', 'smtpHost', 'smtpPort', 'smtpMode'];
 
 export function installAdmin(app, api) {
-  const { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage } = api;
+  const { config, esc, csrfInput, checkCsrf, authLimit, countFail, clearFail, requireAdmin, sendPage, rotateSession, reclassifySession } = api;
   const bundled = config.mode === 'bundled-hmail';
   if (!bundled) installMailServers(app, { requireAdmin, sendPage });
   app.use('/previews', express.static(publicPath('previews'), { index: false }));
@@ -28,7 +28,7 @@ export function installAdmin(app, api) {
       '<label>Password<input name="password" type="password" autocomplete="current-password" required></label><div><button>Log in</button></div></form></section>';
   }
   app.get('/admin/login', (req, res) => req.session.admin ? res.redirect('/admin') : sendPage(req, res, 'Administrator login', form(req)));
-  app.post('/admin/login', checkCsrf, loginLimit, async (req, res) => {
+  app.post('/admin/login', checkCsrf, authLimit('admin', req => bundled ? 'administrator' : req.body.username, false, async (req, res) => {
     let valid = false;
     if (bundled) {
       try { await hmail('ping', String(req.body.password || '')); valid = true; } catch { /* Use the same error for an invalid password or unavailable COM service. */ }
@@ -40,9 +40,10 @@ export function installAdmin(app, api) {
     clearFail(req);
     req.session.admin = true;
     if (bundled) req.session.adminPassword = String(req.body.password);
+    rotateSession(req, res);
     res.redirect('/admin');
-  });
-  app.post('/admin/logout', checkCsrf, (req, res) => { delete req.session.admin; delete req.session.adminPassword; res.redirect('/mail/login'); });
+  }));
+  app.post('/admin/logout', checkCsrf, (req, res) => { delete req.session.admin; delete req.session.adminPassword; reclassifySession(req.sessionId); res.redirect('/mail/login'); });
   app.get('/source', (req, res) => res.redirect(config.sourceUrl));
   app.get('/site-logo', (req, res) => {
     res.set('Cache-Control', 'no-cache');

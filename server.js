@@ -19,6 +19,9 @@ import { renderMessageHtml } from './message-render.js';
 import { folderClient } from './folders.js';
 import { installFolderActions, localHmailEmpty, trashFolder } from './folder-actions.js';
 import { findSavedDraftUid } from './draft-uid.js';
+import { createSessionStore } from './session-store.js';
+import { createAuthLimiter } from './auth-limiter.js';
+import { matchesComposeMailbox, snapshotMailbox } from './compose-mailbox.js';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -28,9 +31,9 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const config = await readConfig();
 const bundled = config.mode === 'bundled-hmail';
 if (bundled && process.env.KINODE_MAIL_BUNDLED_HMAIL !== '1') throw new Error('Bundled hMailServer mode must start through bundled-start.js.');
-const sessions = new Map();
-const failed = new Map();
-const SESSION_MS = 30 * 60 * 1000;
+const sessionStore = createSessionStore({ origin: config.origin });
+const { sessions } = sessionStore;
+const authLimiter = createAuthLimiter();
 const addressRe = /^[a-z0-9][a-z0-9._+-]{0,63}@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024, files: 3, fields: 20, fieldSize: 2 * 1024 * 1024, parts: 24 } }).array('attachments', 3);
 const mailboxSettingsDir = path.join(dataDir, 'mailbox-settings');
@@ -65,23 +68,6 @@ function random() { return randomBytes(32).toString('base64url'); }
 function mailboxSettingsPath(address) { return path.join(mailboxSettingsDir, createHash('sha256').update(address.toLowerCase()).digest('hex') + '.json'); }
 async function loadMailboxSettings(address) { try { const data = JSON.parse(await readFile(mailboxSettingsPath(address), 'utf8')); return { signature: String(data.signature || '').slice(0, 2000) }; } catch { return { signature: '' }; } }
 async function saveMailboxSettings(address, settings) { await mkdir(mailboxSettingsDir, { recursive: true }); await writeFile(mailboxSettingsPath(address), JSON.stringify(settings), { mode: 0o600 }); }
-function cookie(req, name) { return (req.headers.cookie || '').split(';').map(s => s.trim()).find(s => s.startsWith(`${name}=`))?.slice(name.length + 1); }
-function getSession(req, res) {
-  let id = cookie(req, 'kmsmail');
-  if (req.path === '/mail/list-updates' || req.path === '/mail/inbox-status' || req.path === '/mail/account-unread') {
-    const current = sessions.get(id);
-    return current && current.expires > Date.now() ? current : {};
-  }
-  let session = sessions.get(id);
-  if (!session || session.expires < Date.now()) {
-    if (id) sessions.delete(id);
-    id = random(); session = { csrf: random(), expires: Date.now() + SESSION_MS };
-    sessions.set(id, session);
-  }
-  session.expires = Date.now() + SESSION_MS;
-  res.setHeader('Set-Cookie', `kmsmail=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=1800${config.origin.startsWith('https:') ? '; Secure' : ''}`);
-  return session;
-}
 function csrfInput(req) { return `<input type="hidden" name="csrf" value="${esc(req.session.csrf)}">`; }
 function layout(req, title, body, message = '') {
   const nav = `<a href="/">Home</a>${req.session.mail ? '<a href="/mail">Webmail</a>' : ''}${req.session.admin ? '<a href="/admin">Admin</a>' : ''}`;
@@ -101,31 +87,33 @@ async function requireAdmin(req, res, next) {
   if (!req.session.admin || (bundled && !req.session.adminPassword)) return res.redirect('/admin/login');
   if (bundled) {
     try { await hmail('ping', req.session.adminPassword); }
-    catch { delete req.session.admin; delete req.session.adminPassword; return res.redirect('/admin/login'); }
+    catch { delete req.session.admin; delete req.session.adminPassword; sessionStore.reclassify(req.sessionId); return res.redirect('/admin/login'); }
   }
   next();
 }
 function requireMail(req, res, next) { if (!req.session.mail) return res.redirect('/mail/login'); next(); }
 function requireMailJson(req, res, next) { if (!req.session.mail) return res.status(401).json({ error: 'Session expired. Log in again.' }); next(); }
-function loginLimit(req, res, next) {
-  const key = req.ip;
-  const state = failed.get(key);
-  if (state && state.until > Date.now() && state.count >= 8) return sendPage(req, res, 'Too many attempts', '<p>Try again in 15 minutes.</p>', '', 429);
-  next();
+function authLimit(realm, principal, json, handler) {
+  return async (req, res) => {
+    const attempt = authLimiter.enter(req.ip, realm, principal(req));
+    if (!attempt.allowed) {
+      const message = attempt.reason === 'busy' ? 'Too many sign-ins in progress. Try again shortly.' : 'Too many attempts. Try again in 15 minutes.';
+      return json ? res.status(429).json({ error: message }) : sendPage(req, res, 'Too many attempts', `<p>${message}</p>`, '', 429);
+    }
+    req.authAttempt = attempt;
+    try { await handler(req, res); }
+    finally { authLimiter.release(attempt); }
+  };
 }
-function loginLimitJson(req, res, next) {
-  const state = failed.get(req.ip);
-  if (state && state.until > Date.now() && state.count >= 8) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
-  next();
-}
-function countFail(req) { const key = req.ip; const prev = failed.get(key); failed.set(key, { count: prev && prev.until > Date.now() ? prev.count + 1 : 1, until: Date.now() + 15 * 60 * 1000 }); }
-function clearFail(req) { failed.delete(req.ip); }
+function countFail(req) { authLimiter.fail(req.authAttempt); }
+function clearFail(req) { authLimiter.succeed(req.authAttempt); }
 async function revokeMailboxSessions(address, deleted = false) {
-  for (const session of sessions.values()) {
+  for (const [id, session] of sessions) {
     delete session.mailAccounts?.[address];
     if (session.mail?.address === address) delete session.mail;
     if (session.passkeyAuthentication?.address === address) delete session.passkeyAuthentication;
     if (session.passkeyRegistration?.address === address) delete session.passkeyRegistration;
+    sessionStore.reclassify(id);
   }
   await removePasskeyRecord(address);
   if (deleted) await unlink(mailboxSettingsPath(address)).catch(error => { if (error.code !== 'ENOENT') throw error; });
@@ -178,28 +166,36 @@ function loginPage(req, title, address = '', message = '', designId) {
 }
 function sendLoginPage(req, res, title, address = '', message = '', status = 200) { res.status(status).type('html').send(loginPage(req, title, address, message)); }
 
-app.use((req, res, next) => { req.session = getSession(req, res); res.setHeader('Cache-Control', 'no-store'); next(); });
 app.get('/health', (req, res) => res.json({ ok: true }));
 app.get('/', (req, res) => res.redirect('/mail/login'));
-installAdmin(app, { config, esc, csrfInput, checkCsrf, loginLimit, countFail, clearFail, requireAdmin, sendPage, revokeMailboxSessions });
+app.use((req, res, next) => {
+  const passive = ['/mail/list-updates', '/mail/inbox-status', '/mail/account-unread'].includes(req.path);
+  req.session = sessionStore.get(req, res, { passive });
+  if (!req.session) return res.status(503).type('text').send('Too many active sessions. Try again later.');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+installAdmin(app, { config, esc, csrfInput, checkCsrf, authLimit, countFail, clearFail, requireAdmin, sendPage, revokeMailboxSessions, rotateSession: sessionStore.rotate, reclassifySession: sessionStore.reclassify });
 app.get('/admin/preview/login/:design', requireAdmin, (req, res) => {
   if (!loginDesigns.some(design => design.id === req.params.design)) return res.sendStatus(404);
   return res.type('html').send(loginPage(req, 'Sign in to your mailbox', '', '', req.params.design));
 });
 app.get('/mail/login', (req, res) => req.session.mail && req.query.add !== '1' ? res.redirect('/mail') : sendLoginPage(req, res, req.session.mail ? 'Add a mailbox' : 'Sign in to your mailbox', String(req.query.address || '').slice(0, 254)));
-function finishMailLogin(req, address, password) {
+function finishMailLogin(req, res, address, password) {
   req.session.mailAccounts ||= {};
   if (!req.session.mailAccounts[address] && Object.keys(req.session.mailAccounts).length >= 10) delete req.session.mailAccounts[Object.keys(req.session.mailAccounts)[0]];
   req.session.mailAccounts[address] = { address, password };
   req.session.mail = req.session.mailAccounts[address];
+  sessionStore.rotate(req, res);
   clearFail(req);
 }
-app.post('/mail/login', checkCsrf, loginLimit, async (req, res) => {
+app.post('/mail/login', checkCsrf, authLimit('mail', req => req.body.address, false, async (req, res) => {
   const address = String(req.body.address || '').trim().toLowerCase(), password = String(req.body.password || '');
   if (!validAddress(address) || !password) return sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Check the email address and password, then try again.', 401);
   try {
     await withImap({ address, password });
-    finishMailLogin(req, address, password);
+    if (!sessionStore.canAddMailbox(address, req.sessionId)) return sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Too many active sessions for this mailbox. Sign out on another device and try again.', 429);
+    finishMailLogin(req, res, address, password);
     try {
       const record = await loadPasskeyRecord(address);
       if (record.credentials.length) { record.secret = await protectPassword(address, password); await savePasskeyRecord(address, record); }
@@ -207,12 +203,12 @@ app.post('/mail/login', checkCsrf, loginLimit, async (req, res) => {
     res.redirect('/mail');
   }
   catch { countFail(req); sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Check the email address and password, then try again.', 401); }
-});
+}));
 app.get('/mail/passkeys', requireMailJson, async (req, res) => {
   const record = await loadPasskeyRecord(req.session.mail.address);
   res.json({ credentials: record.credentials.map(({ id, name, rpID, createdAt }) => ({ id, name, rpID, createdAt })) });
 });
-app.post('/mail/passkeys/register/options', requireMailJson, checkJsonCsrf, loginLimitJson, async (req, res) => {
+app.post('/mail/passkeys/register/options', requireMailJson, checkJsonCsrf, authLimit('mail', req => req.session.mail.address, true, async (req, res) => {
   const rp = relyingParty(req);
   if (!rp) return res.status(400).json({ error: 'Use the configured public origin to add a passkey.' });
   const address = req.session.mail.address;
@@ -220,6 +216,7 @@ app.post('/mail/passkeys/register/options', requireMailJson, checkJsonCsrf, logi
   if (!password || password.length > 1024) return res.status(400).json({ error: 'Enter your mailbox password to add a key.' });
   try { await withImap({ address, password }); }
   catch { countFail(req); return res.status(401).json({ error: 'The mailbox password was incorrect.' }); }
+  clearFail(req);
   req.session.mail.password = password;
   const record = await loadPasskeyRecord(address);
   if (record.credentials.length >= 10) return res.status(400).json({ error: 'This mailbox already has 10 passkeys or security keys.' });
@@ -234,8 +231,8 @@ app.post('/mail/passkeys/register/options', requireMailJson, checkJsonCsrf, logi
   });
   req.session.passkeyRegistration = { address, kind, ...rp, challenge: options.challenge, expires: Date.now() + 5 * 60 * 1000 };
   res.json(options);
-});
-app.post('/mail/passkeys/register/verify', requireMailJson, checkJsonCsrf, async (req, res) => {
+}));
+app.post('/mail/passkeys/register/verify', requireMailJson, checkJsonCsrf, authLimit('passkey-register', req => req.session.mail.address, true, async (req, res) => {
   const pending = req.session.passkeyRegistration;
   delete req.session.passkeyRegistration;
   if (!pending || pending.expires < Date.now() || pending.address !== req.session.mail.address) return res.status(400).json({ error: 'Passkey setup expired. Try again.' });
@@ -250,10 +247,11 @@ app.post('/mail/passkeys/register/verify', requireMailJson, checkJsonCsrf, async
     record.credentials.push({ id: credential.id, name: pending.kind === 'securityKey' ? 'Security key' : 'Passkey', rpID: pending.rpID, publicKey: Buffer.from(credential.publicKey).toString('base64url'), counter: credential.counter, transports: credential.transports || [], createdAt: new Date().toISOString() });
     record.secret = await protectPassword(pending.address, req.session.mail.password);
     await savePasskeyRecord(pending.address, record);
+    clearFail(req);
     res.json({ ok: true });
   } catch { countFail(req); res.status(400).json({ error: 'Could not verify this passkey or security key. Try again.' }); }
-});
-app.post('/mail/passkeys/auth/options', checkJsonCsrf, loginLimitJson, async (req, res) => {
+}));
+app.post('/mail/passkeys/auth/options', checkJsonCsrf, authLimit('passkey-auth', req => req.body.address, true, async (req, res) => {
   const rp = relyingParty(req);
   const address = String(req.body.address || '').trim().toLowerCase();
   if (!rp || !validAddress(address)) return res.status(400).json({ error: 'Enter a valid mailbox address.' });
@@ -263,8 +261,8 @@ app.post('/mail/passkeys/auth/options', checkJsonCsrf, loginLimitJson, async (re
   const options = await generateAuthenticationOptions({ rpID: rp.rpID, allowCredentials: keys.map(key => ({ id: key.id, transports: key.transports })), userVerification: 'required' });
   req.session.passkeyAuthentication = { address, ...rp, challenge: options.challenge, expires: Date.now() + 5 * 60 * 1000 };
   res.json(options);
-});
-app.post('/mail/passkeys/auth/verify', checkJsonCsrf, loginLimitJson, async (req, res) => {
+}));
+app.post('/mail/passkeys/auth/verify', checkJsonCsrf, authLimit('passkey-auth', req => req.session.passkeyAuthentication?.address, true, async (req, res) => {
   const pending = req.session.passkeyAuthentication;
   delete req.session.passkeyAuthentication;
   if (!pending || pending.expires < Date.now()) return res.status(400).json({ error: 'Passkey sign-in expired. Try again.' });
@@ -281,10 +279,11 @@ app.post('/mail/passkeys/auth/verify', checkJsonCsrf, loginLimitJson, async (req
     const password = await unprotectPassword(pending.address, record.secret);
     try { await withImap({ address: pending.address, password }); }
     catch { return res.status(401).json({ error: 'The mailbox password changed. Log in with your password to restore passkey access.' }); }
-    finishMailLogin(req, pending.address, password);
+    if (!sessionStore.canAddMailbox(pending.address, req.sessionId)) return res.status(429).json({ error: 'Too many active sessions for this mailbox. Sign out on another device and try again.' });
+    finishMailLogin(req, res, pending.address, password);
     res.json({ ok: true });
   } catch { countFail(req); res.status(401).json({ error: 'Could not verify this passkey or security key.' }); }
-});
+}));
 app.post('/mail/passkeys/remove', requireMailJson, checkJsonCsrf, async (req, res) => {
   const id = String(req.body.id || '');
   const address = req.session.mail.address;
@@ -306,11 +305,13 @@ app.post('/mail/logout', checkCsrf, (req, res) => {
   if (req.session.mail) delete req.session.mailAccounts?.[req.session.mail.address];
   req.session.mail = Object.values(req.session.mailAccounts || {})[0];
   if (!req.session.mail) delete req.session.mail;
+  sessionStore.reclassify(req.sessionId);
   res.redirect(req.session.mail ? '/mail' : '/mail/login');
 });
 app.post('/mail/logout-all', checkCsrf, (req, res) => {
   delete req.session.mail;
   delete req.session.mailAccounts;
+  sessionStore.reclassify(req.sessionId);
   res.redirect('/mail/login');
 });
 const paths = {
@@ -421,12 +422,12 @@ function cleanComposeHtml(html) {
     } }
   });
 }
-function composeView(req, folder, compose) {
+function composeView(req, folder, compose, mail) {
   const existing = (compose.attachments || []).map((a, i) => `<label class="compose-file"><input type="checkbox" name="keepAttachment" value="${i}" checked><span>${icon('attach', 16)} ${esc(a.filename || `Attachment ${i + 1}`)}</span><small>${Math.ceil(a.size / 1024)} KB</small></label>`).join('');
   return `<div class="reader-top compose-header"><div><p class="reader-kicker">${compose.draftUid ? 'Saved draft' : 'New message'}</p><h2>${compose.draftUid ? 'Edit draft' : 'Compose'}</h2></div></div>
-    <form class="compose-form" method="post" action="/mail/send" enctype="multipart/form-data" data-composer>${csrfInput(req)}<input type="hidden" name="draftUid" value="${esc(compose.draftUid || '')}"><input type="hidden" name="forwardFolder" value="${esc(compose.forwardFolder || '')}"><input type="hidden" name="forwardUid" value="${esc(compose.forwardUid || '')}"><input type="hidden" name="bodyText"><input type="hidden" name="bodyHtml">
+    <form class="compose-form" method="post" action="/mail/send" enctype="multipart/form-data" data-composer>${csrfInput(req)}<input type="hidden" name="mailbox" value="${esc(mail.address)}"><input type="hidden" name="draftUid" value="${esc(compose.draftUid || '')}"><input type="hidden" name="forwardFolder" value="${esc(compose.forwardFolder || '')}"><input type="hidden" name="forwardUid" value="${esc(compose.forwardUid || '')}"><input type="hidden" name="bodyText"><input type="hidden" name="bodyHtml">
       <div class="compose-actions compose-actions-top"><button class="primary-action" type="submit">${icon('sent', 17)} Send</button><button class="tool-button" type="submit" formaction="/mail/draft">Save draft</button><button class="tool-button danger-tool" type="submit" formaction="/mail/draft/discard" data-discard-draft>${compose.draftUid ? 'Discard draft' : 'Discard'}</button><span class="compose-autosave-status" role="status" aria-live="polite" data-autosave-status>${compose.draftUid ? 'Draft saved' : ''}</span></div>
-      <div class="compose-line"><span>From</span><strong>${esc(req.session.mail.address)}</strong></div>
+      <div class="compose-line"><span>From</span><strong>${esc(mail.address)}</strong></div>
       <label class="compose-line"><span>To</span><input name="to" type="text" autocomplete="off" value="${esc(compose.to || '')}" placeholder="name@example.com"></label>
       <label class="compose-line"><span>Cc</span><input name="cc" type="text" autocomplete="off" value="${esc(compose.cc || '')}" placeholder="Add carbon copy recipients"></label>
       <label class="compose-line"><span>Bcc</span><input name="bcc" type="text" autocomplete="off" value="${esc(compose.bcc || '')}" placeholder="Add private recipients"></label>
@@ -533,7 +534,7 @@ function folderActionControls(req, trashPath) {
     </form>
   </dialog>`;
 }
-function mailWorkspace(req, folder, data, selected = null, compose = null, mailSettings = null) {
+function mailWorkspace(req, folder, data, selected = null, compose = null, mailSettings = null, composeMail = req.session.mail) {
   const query = String(req.query.q || '').slice(0, 100).trim();
   const snapshot = listSnapshot(req, folder, data, query, selected?.uid);
   const standardFolders = ['INBOX', 'Sent', 'Drafts', 'Archive', 'Junk', 'Trash'];
@@ -557,14 +558,14 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, mailS
   const sidebar = `<aside id="mail-folders" class="mail-sidebar"><a class="sidebar-compose" href="/mail/compose">${icon('compose', 19)}<span>Compose</span></a><nav class="folder-nav primary-folders">${primaryLinks}</nav><details class="sidebar-more" ${['archive', 'junk', 'trash'].includes(folder.toLowerCase()) ? 'open' : ''}><summary>${icon('menu', 17)}<span>More</span></summary><nav class="folder-nav">${moreLinks}</nav></details><div class="sidebar-labels-head"><strong>Labels</strong><details class="label-create"><summary title="Create label" aria-label="Create label">+</summary><form method="post" action="/mail/folders">${csrfInput(req)}<label>New label<input name="name" maxlength="40" required placeholder="Project name"></label><button type="submit">Create</button></form></details></div><nav class="folder-nav label-nav">${customLinks || '<p class="label-empty">No labels yet</p>'}</nav><div class="sidebar-bottom"><a href="/mail/settings">${icon('settings', 17)} Settings</a>${req.session.admin ? `<a href="/admin">${icon('settings', 17)} Administration</a>` : ''}<form method="post" action="/mail/logout">${csrfInput(req)}<button>${icon('arrow', 17)} Sign out</button></form></div></aside>`;
   let reader;
   if (compose) {
-    reader = composeView(req, folder, compose);
+    reader = composeView(req, folder, compose, composeMail);
   } else if (selected) {
     const m = selected.mail;
     const attachments = m.attachments.map((a, i) => `<a class="attachment" href="/mail/attachment?folder=${url(folder)}&uid=${selected.uid}&index=${i}">${icon('attach', 17)} <span>${esc(a.filename || `Attachment ${i + 1}`)}</span><small>${Math.ceil(a.size / 1024)} KB</small></a>`).join('');
     const replyTo = (m.from?.value || [])[0]?.address || '';
-    const imagesHidden = req.query.images === '0';
-    const imageNotice = imagesHidden ? `Sender images are hidden for this message. <a href="/mail/message?folder=${url(folder)}&uid=${selected.uid}">Show images</a>` : `Sender images are shown for this message. <a href="/mail/message?folder=${url(folder)}&uid=${selected.uid}&images=0">Hide images</a>`;
-    const content = m.html ? `<div class="html-message"><div class="image-notice">${imageNotice}</div><iframe title="Message content" sandbox="allow-popups" referrerpolicy="no-referrer" src="/mail/render?folder=${url(folder)}&uid=${selected.uid}${imagesHidden ? '&images=0' : ''}"></iframe></div>` : `<div class="reader-text">${esc(m.text || '')}</div>`;
+    const imagesShown = req.query.images === '1';
+    const imageNotice = imagesShown ? `External images are shown for this message. <a href="/mail/message?folder=${url(folder)}&uid=${selected.uid}">Hide images</a>` : `External images are hidden for this message. <a href="/mail/message?folder=${url(folder)}&uid=${selected.uid}&images=1">Show images</a>`;
+    const content = m.html ? `<div class="html-message"><div class="image-notice">${imageNotice}</div><iframe title="Message content" sandbox="allow-popups" referrerpolicy="no-referrer" src="/mail/render?folder=${url(folder)}&uid=${selected.uid}${imagesShown ? '&images=1' : ''}"></iframe></div>` : `<div class="reader-text">${esc(m.text || '')}</div>`;
     const messageUrl = `folder=${url(folder)}&uid=${selected.uid}`;
     const replyUrl = `/mail/compose?mode=reply&${messageUrl}`;
     const forwardUrl = `/mail/compose?mode=forward&${messageUrl}`;
@@ -677,7 +678,7 @@ app.get('/mail/render', requireMail, async (req, res) => {
   const rendered = renderMessageHtml(m, { dark: !palette.light });
   const html = m.html ? rendered.body : `<pre>${esc(m.text || '')}</pre>`;
   res.removeHeader('X-Frame-Options');
-  res.setHeader('Content-Security-Policy', `default-src 'none'; img-src data:${req.query.images === '0' ? '' : ' https:'}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`);
+  res.setHeader('Content-Security-Policy', `default-src 'none'; img-src data:${req.query.images === '1' ? ' https:' : ''}; style-src 'unsafe-inline'; font-src data:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'`);
   res.setHeader('Referrer-Policy', 'no-referrer');
   res.type('html').send(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>html,body{margin:0;color-scheme:${palette.light ? 'light' : 'dark'};background:transparent;color:${palette.text};font:15px/1.5 Arial,sans-serif;overflow-wrap:anywhere}body{padding:24px}table{max-width:100%}img{max-width:100%}a{color:${palette.link}}</style>${rendered.styles}</head><body>${html}</body></html>`);
 });
@@ -691,28 +692,30 @@ app.get('/mail/attachment', requireMail, async (req, res) => {
   res.send(a.content);
 });
 app.get('/mail/compose', requireMail, async (req, res) => {
+  const selectedMail = req.session.mail;
+  const mail = snapshotMailbox(selectedMail);
   const compose = { to: String(req.query.to || '').slice(0, 500), cc: '', bcc: '', subject: String(req.query.subject || '').slice(0, 300), text: '', html: '', attachments: [] };
   const draftUid = Number(req.query.draft);
   if (req.query.draft) {
     if (!Number.isSafeInteger(draftUid) || draftUid < 1) throw new Error('Invalid draft');
-    const draft = await getParsed(req.session.mail, 'Drafts', draftUid);
+    const draft = await getParsed(mail, 'Drafts', draftUid);
     Object.assign(compose, { draftUid, to: draftAddressText(draft, 'to'), cc: draftAddressText(draft, 'cc'), bcc: draftAddressText(draft, 'bcc'), subject: draft.subject || '', text: draft.text || '', html: draft.html || '', attachments: draft.attachments });
   } else if (['reply', 'replyall', 'forward'].includes(req.query.mode)) {
     const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
     if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
-    const source = await getParsed(req.session.mail, folder, uid);
+    const source = await getParsed(mail, folder, uid);
     const from = (source.replyTo?.value || source.from?.value || [])[0]?.address || '';
     const originalSubject = source.subject || '';
     compose.subject = `${req.query.mode === 'forward' ? 'Fwd: ' : 'Re: '}${originalSubject.replace(/^(re|fwd):\s*/i, '')}`;
     if (req.query.mode !== 'forward') compose.to = from;
-    if (req.query.mode === 'replyall') compose.cc = [...(source.to?.value || []), ...(source.cc?.value || [])].map(a => a.address).filter(a => a && a.toLowerCase() !== req.session.mail.address.toLowerCase() && a.toLowerCase() !== from.toLowerCase()).join(', ');
+    if (req.query.mode === 'replyall') compose.cc = [...(source.to?.value || []), ...(source.cc?.value || [])].map(a => a.address).filter(a => a && a.toLowerCase() !== mail.address.toLowerCase() && a.toLowerCase() !== from.toLowerCase()).join(', ');
     const quote = (source.text || '').slice(0, 12000);
     compose.html = `<p><br></p><blockquote>On ${esc(source.date?.toLocaleString() || 'an earlier date')}, ${esc(from)} wrote:<br>${esc(quote).replace(/\n/g, '<br>')}</blockquote>`;
     compose.text = `\n\nOn ${source.date?.toLocaleString() || 'an earlier date'}, ${from} wrote:\n${quote.split('\n').map(line => '> ' + line).join('\n')}`;
     if (req.query.mode === 'forward') Object.assign(compose, { attachments: source.attachments, forwardFolder: folder, forwardUid: uid });
   }
   if (!req.query.draft) {
-    const { signature } = await loadMailboxSettings(req.session.mail.address);
+    const { signature } = await loadMailboxSettings(mail.address);
     if (signature) {
       const signatureHtml = `<p><br></p><p>--<br>${esc(signature).replace(/\n/g, '<br>')}</p>`;
       compose.html = signatureHtml + compose.html;
@@ -720,8 +723,9 @@ app.get('/mail/compose', requireMail, async (req, res) => {
     }
   }
   const folder = req.query.draft ? 'Drafts' : 'INBOX';
-  const data = await folderData(req.session.mail, folder);
-  res.type('html').send(mailWorkspace(req, folder, data, null, compose));
+  const data = await folderData(mail, folder);
+  if (req.session.mail !== selectedMail) return res.sendStatus(409);
+  res.type('html').send(mailWorkspace(req, folder, data, null, compose, null, mail));
 });
 function parseRecipients(value) { return String(value || '').split(/[;,]/).map(s => s.trim().toLowerCase()).filter(Boolean); }
 function draftAddressText(draft, field) {
@@ -731,7 +735,17 @@ function draftAddressText(draft, field) {
   }
   return (draft[field]?.value || []).map(a => a.address).filter(Boolean).join(', ');
 }
-async function composeMessage(req, requireComplete) {
+function requireComposeMailbox(json = false) {
+  return (req, res, next) => {
+    if (!matchesComposeMailbox(req.session, req.body?.mailbox)) {
+      if (json) return res.status(409).json({ error: 'Mailbox changed. Reopen the draft from the current mailbox.' });
+      return sendPage(req, res, 'Mailbox changed', '<p>Reopen the draft from the current mailbox.</p>', '', 409);
+    }
+    req.composeMail = snapshotMailbox(req.session.mail);
+    next();
+  };
+}
+async function composeMessage(req, mail, requireComplete) {
   const addressFields = ['to', 'cc', 'bcc'].map(field => String(req.body[field] || ''));
   const to = parseRecipients(addressFields[0]), cc = parseRecipients(addressFields[1]), bcc = parseRecipients(addressFields[2]);
   const recipients = [...new Set([...to, ...cc, ...bcc])];
@@ -743,31 +757,33 @@ async function composeMessage(req, requireComplete) {
     const sourceUid = draftUid || Number(req.body.forwardUid);
     const sourceFolder = draftUid ? 'Drafts' : String(req.body.forwardFolder || 'INBOX');
     if (!Number.isSafeInteger(sourceUid) || sourceUid < 1) throw new Error('Invalid source message');
-    const draft = await getParsed(req.session.mail, sourceFolder, sourceUid);
+    const draft = await getParsed(mail, sourceFolder, sourceUid);
     const keep = new Set([req.body.keepAttachment].flat().map(Number));
     attachments = [...draft.attachments.filter((a, i) => keep.has(i)).map(a => ({ filename: a.filename, content: a.content, contentType: a.contentType })), ...attachments];
   }
   if (attachments.length > 3 || attachments.reduce((total, a) => total + a.content.length, 0) > 12 * 1024 * 1024) throw new Error('Attachments exceed the 3-file, 12 MB total limit');
   const draftHeaders = requireComplete ? undefined : Object.fromEntries(['to', 'cc', 'bcc'].map((field, index) => [`X-Kinode-Draft-${field}`, Buffer.from(addressFields[index], 'utf8').toString('base64')]));
-  const messageId = `<${randomBytes(16).toString('hex')}@${req.session.mail.address.split('@')[1]}>`;
-  const compiled = new MailComposer({ from: req.session.mail.address, to: to.filter(validAddress).join(', '), cc: cc.filter(validAddress).join(', '), bcc: bcc.filter(validAddress).join(', '), subject, text, html: html || undefined, attachments, headers: draftHeaders, messageId, disableFileAccess: true, disableUrlAccess: true }).compile();
+  const messageId = `<${randomBytes(16).toString('hex')}@${mail.address.split('@')[1]}>`;
+  const compiled = new MailComposer({ from: mail.address, to: to.filter(validAddress).join(', '), cc: cc.filter(validAddress).join(', '), bcc: bcc.filter(validAddress).join(', '), subject, text, html: html || undefined, attachments, headers: draftHeaders, messageId, disableFileAccess: true, disableUrlAccess: true }).compile();
   compiled.keepBcc = !requireComplete;
   const raw = await compiled.build();
   return { raw, recipients, draftUid, messageId };
 }
-app.post('/mail/send', requireMail, upload, checkCsrf, async (req, res) => {
-  const { raw, recipients, draftUid } = await composeMessage(req, true);
-  const transport = nodemailer.createTransport({ ...transportSettings(config, 'smtp'), auth: { user: req.session.mail.address, pass: req.session.mail.password } });
-  try { await transport.sendMail({ envelope: { from: req.session.mail.address, to: recipients }, raw }); }
+app.post('/mail/send', requireMail, upload, checkCsrf, requireComposeMailbox(), async (req, res) => {
+  const mail = req.composeMail;
+  const { raw, recipients, draftUid } = await composeMessage(req, mail, true);
+  const transport = nodemailer.createTransport({ ...transportSettings(config, 'smtp'), auth: { user: mail.address, pass: mail.password } });
+  try { await transport.sendMail({ envelope: { from: mail.address, to: recipients }, raw }); }
   finally { transport.close(); }
   let saved = true;
-  try { await withImap(req.session.mail, async client => { await ensureFolders(client); await client.append('Sent', raw, ['\\Seen']); if (draftUid) { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(draftUid), { uid: true }); } finally { lock.release(); } } }); }
+  try { await withImap(mail, async client => { await ensureFolders(client); await client.append('Sent', raw, ['\\Seen']); if (draftUid) { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(draftUid), { uid: true }); } finally { lock.release(); } } }); }
   catch { saved = false; }
   res.redirect('/mail?message=' + url(saved ? 'Message sent' : 'Message sent; could not save a copy in Sent'));
 });
-app.post('/mail/draft', requireMail, upload, checkCsrf, async (req, res) => {
-  const { raw, draftUid } = await composeMessage(req, false);
-  await withImap(req.session.mail, async client => {
+app.post('/mail/draft', requireMail, upload, checkCsrf, requireComposeMailbox(), async (req, res) => {
+  const mail = req.composeMail;
+  const { raw, draftUid } = await composeMessage(req, mail, false);
+  await withImap(mail, async client => {
     await ensureFolders(client);
     await client.append('Drafts', raw, ['\\Draft', '\\Seen']);
     if (draftUid) { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(draftUid), { uid: true }); } finally { lock.release(); } }
@@ -780,10 +796,11 @@ function uploadAutosave(req, res, next) {
     next();
   });
 }
-app.post('/mail/draft/autosave', requireMailJson, uploadAutosave, checkJsonCsrf, async (req, res) => {
+app.post('/mail/draft/autosave', requireMailJson, uploadAutosave, checkJsonCsrf, requireComposeMailbox(true), async (req, res) => {
+  const mail = req.composeMail;
   try {
-    const { raw, draftUid, messageId } = await composeMessage(req, false);
-    const uid = await withImap(req.session.mail, async client => {
+    const { raw, draftUid, messageId } = await composeMessage(req, mail, false);
+    const uid = await withImap(mail, async client => {
       await ensureFolders(client);
       const lock = await client.getMailboxLock('Drafts');
       try {
@@ -805,10 +822,11 @@ app.post('/mail/draft/autosave', requireMailJson, uploadAutosave, checkJsonCsrf,
     res.status(validation ? 400 : 500).json({ error: validation ? error.message : 'Could not save draft. Try again.' });
   }
 });
-app.post('/mail/draft/discard', requireMail, upload, checkCsrf, async (req, res) => {
+app.post('/mail/draft/discard', requireMail, upload, checkCsrf, requireComposeMailbox(), async (req, res) => {
+  const mail = req.composeMail;
   const uid = Number(req.body.draftUid);
   if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid draft');
-  await withImap(req.session.mail, async client => { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(uid), { uid: true }); } finally { lock.release(); } });
+  await withImap(mail, async client => { const lock = await client.getMailboxLock('Drafts'); try { await client.messageDelete(String(uid), { uid: true }); } finally { lock.release(); } });
   res.redirect('/mail?folder=Drafts&message=' + url('Draft discarded'));
 });
 app.post('/mail/folders', requireMail, checkCsrf, async (req, res) => {
@@ -913,5 +931,5 @@ app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) return sendPage(req, res, 'Attachment limit', '<p>Attach up to three files, each no larger than 4 MB, and try again.</p><p><a href="/mail/compose">Back to compose</a></p>', '', 400);
   sendPage(req, res, 'Mail error', '<p>Could not complete the request. Please try again.</p><p><a href="/">Home</a></p>', '', 500);
 });
-setInterval(() => { const now = Date.now(); for (const [id, s] of sessions) if (s.expires < now) sessions.delete(id); for (const [id, s] of failed) if (s.until < now) failed.delete(id); }, 60000).unref();
+setInterval(() => { sessionStore.prune(); authLimiter.prune(); }, 60000).unref();
 app.listen(config.port, config.bind, () => console.log('Webmail listening on ' + config.bind + ':' + config.port));
