@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { dataDir, defaults, initializeBundled, settings } from './config.js';
 import { hmail } from './bundled-hmail.js';
-import { isDirectLoopback, isSetupHost } from './bundled-security.js';
+import { createSetupFailureLimiter, createSetupProbe, isDirectLoopback, isSetupHost } from './bundled-security.js';
 
 if (process.env.KINODE_MAIL_BUNDLED_HMAIL !== '1') throw new Error('Start bundled hMailServer mode with KINODE_MAIL_BUNDLED_HMAIL=1.');
 
@@ -20,7 +20,11 @@ const setupPort = Number(portText);
 const launchFile = process.env.KINODE_MAIL_LAUNCH_FILE;
 if (launchFile && !path.isAbsolute(launchFile)) throw new Error('KINODE_MAIL_LAUNCH_FILE must be an absolute path.');
 const csrf = randomBytes(32).toString('base64url');
-const failures = new Map();
+const failures = createSetupFailureLimiter();
+const probeHmail = createSetupProbe(async () => {
+  try { await hmail('probe', ''); return true; }
+  catch (error) { console.error('hMailServer COM probe failed:', error.message); return false; }
+});
 let busy = false;
 
 async function exists() {
@@ -66,11 +70,8 @@ if (await exists()) {
   });
   app.get('/health', (req, res) => res.json({ ok: true, phase: 'setup' }));
   app.get('/health/hmail', async (req, res) => {
-    try { await hmail('probe', ''); res.json({ ok: true }); }
-    catch (error) {
-      console.error('hMailServer COM probe failed:', error.message);
-      res.status(503).json({ ok: false });
-    }
+    const ok = await probeHmail();
+    res.status(ok === true ? 200 : 503).json({ ok: ok === true });
   });
   app.get('/site-logo', (req, res) => res.type('svg').send('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 48 48"><rect width="48" height="48" rx="11" fill="#151515"/><path d="M14 12v24m20-24L22 24l12 12" fill="none" stroke="#ff8800" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/></svg>'));
   app.get('/', (req, res) => res.redirect('/setup'));
@@ -80,8 +81,7 @@ if (await exists()) {
     if (!validCsrf(req.body.csrf)) return res.sendStatus(403);
     if (busy) return res.sendStatus(409);
     const key = req.socket.remoteAddress;
-    const attempts = failures.get(key);
-    if (attempts && attempts.until > Date.now() && attempts.count >= 8) return res.sendStatus(429);
+    if (failures.blocked(key)) return res.sendStatus(429);
     busy = true;
     try {
       if (await exists()) return res.sendStatus(410);
@@ -95,8 +95,7 @@ if (await exists()) {
       try { await hmail('ping', adminPassword); }
       catch (error) {
         if (error.message === 'Invalid hMailServer Administrator password') {
-          const prior = failures.get(key);
-          failures.set(key, { count: prior && prior.until > Date.now() ? prior.count + 1 : 1, until: Date.now() + 15 * 60 * 1000 });
+          failures.fail(key);
         }
         throw error;
       }
@@ -104,7 +103,7 @@ if (await exists()) {
       if (address) await hmail('ensure-account', adminPassword, { domain, address, newPassword: mailboxPassword });
       await initializeBundled(input);
       await writeLaunchPort(input.port);
-      failures.delete(key);
+      failures.clear(key);
       res.setHeader('Connection', 'close');
       const localBase = input.origin.startsWith('https:') ? input.origin : `http://127.0.0.1:${input.port}`;
       res.once('finish', () => {

@@ -7,6 +7,21 @@ const passkeyDir = path.join(dataDir, 'passkeys');
 const config = await readConfig();
 const origin = new URL(config.origin);
 const key = Buffer.from(config.encryptionKey, 'base64');
+const recordLocks = new Map();
+
+export async function withPasskeyRecordLock(address, action) {
+  const name = passkeyPath(address);
+  const previous = recordLocks.get(name) || Promise.resolve();
+  let unlock;
+  const current = new Promise(resolve => { unlock = resolve; });
+  recordLocks.set(name, current);
+  await previous;
+  try { return await action(); }
+  finally {
+    unlock();
+    if (recordLocks.get(name) === current) recordLocks.delete(name);
+  }
+}
 
 export function relyingParty(req) {
   if (req.get('host')?.toLowerCase() !== origin.host.toLowerCase()) return null;

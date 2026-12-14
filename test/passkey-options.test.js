@@ -69,6 +69,31 @@ test('passkey options do not reveal mailbox enrollment or credential IDs', async
     assert.deepEqual({ ...ready, challenge: '' }, { ...unknown, challenge: '' });
     assert.deepEqual({ ...unready, challenge: '' }, { ...unknown, challenge: '' });
     assert.notEqual(unknown.challenge, ready.challenge);
+    for (let attempt = 0; attempt < 121; attempt++) await optionsFor('unknown@example.org');
+    const passwordAttempt = await fetch(base + '/mail/login', {
+      method: 'POST', redirect: 'manual',
+      headers: { cookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ address: 'unknown@example.org', password: '', csrf })
+    });
+    assert.equal(passwordAttempt.status, 401);
+    const { loadPasskeyRecord, removePasskeyRecord, savePasskeyRecord, withPasskeyRecordLock } = await import('../passkeys.js');
+    await saveFixture(directory, 'race@example.org', { credentials: [{ id: 'cmFjZQ', counter: 0 }], secret: 'fixture-secret' });
+    let resumeVerification;
+    let recordLoaded;
+    const verificationPaused = new Promise(resolve => { recordLoaded = resolve; });
+    const resume = new Promise(resolve => { resumeVerification = resolve; });
+    const verification = withPasskeyRecordLock('race@example.org', async () => {
+      const record = await loadPasskeyRecord('race@example.org');
+      recordLoaded();
+      await resume;
+      record.credentials[0].counter = 1;
+      await savePasskeyRecord('race@example.org', record);
+    });
+    await verificationPaused;
+    const revocation = withPasskeyRecordLock('race@example.org', () => removePasskeyRecord('race@example.org'));
+    resumeVerification();
+    await Promise.all([verification, revocation]);
+    assert.deepEqual((await loadPasskeyRecord('race@example.org')).credentials, []);
   } finally {
     child.kill();
     await rm(directory, { recursive: true, force: true });
