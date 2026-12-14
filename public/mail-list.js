@@ -1,4 +1,48 @@
 const bulkForm = document.querySelector('[data-bulk-form]');
+const readIntentKey = 'kinode-mail-read-intent';
+const markRead = document.querySelector('[data-mark-read]');
+let readIntent;
+try {
+  const targetUrl = new URL(location.href);
+  const nonce = targetUrl.searchParams.get('readIntent');
+  readIntent = JSON.parse(localStorage.getItem(readIntentKey) || 'null');
+  if (nonce) {
+    targetUrl.searchParams.delete('readIntent');
+    history.replaceState(null, '', targetUrl);
+    localStorage.removeItem(readIntentKey);
+  }
+  if (readIntent?.nonce !== nonce) readIntent = null;
+} catch { readIntent = null; }
+if (markRead && readIntent?.mailbox === markRead.dataset.mailbox && readIntent.folder === markRead.dataset.folder && readIntent.uid === markRead.dataset.uid && Date.now() - readIntent.time < 30000) {
+  fetch('/mail/mark-read', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ mailbox: markRead.dataset.mailbox, folder: markRead.dataset.folder, uid: markRead.dataset.uid, csrf: markRead.dataset.csrf }),
+    cache: 'no-store'
+  }).then(response => {
+    if (response.ok) document.querySelector('.message-row.selected')?.classList.remove('unread');
+  }).catch(() => { /* The Mark read control remains available. */ });
+}
+function armReadIntent(link) {
+  if (!link) return;
+  const target = new URL(link.href);
+  if (target.origin !== location.origin || target.pathname !== '/mail/message') return;
+  try {
+    const nonce = crypto.randomUUID();
+    target.searchParams.set('readIntent', nonce);
+    localStorage.setItem(readIntentKey, JSON.stringify({ nonce, mailbox: document.body.dataset.mailbox, folder: target.searchParams.get('folder'), uid: target.searchParams.get('uid'), time: Date.now() }));
+    link.href = target.href;
+  } catch { /* The Mark read control remains available. */ }
+}
+document.addEventListener('click', event => {
+  if (event.isTrusted && !event.defaultPrevented && event.button === 0) armReadIntent(event.target.closest('a.message-row[href]'));
+});
+document.addEventListener('auxclick', event => {
+  if (event.isTrusted && !event.defaultPrevented && event.button === 1) armReadIntent(event.target.closest('a.message-row[href]'));
+});
+document.addEventListener('keydown', event => {
+  if (event.isTrusted && !event.defaultPrevented && event.key === 'Enter') armReadIntent(event.target.closest('a.message-row[href]'));
+});
 if (bulkForm) {
   const list = document.querySelector('.mail-list');
   const scroll = list.querySelector('.list-scroll');

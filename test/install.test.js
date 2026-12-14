@@ -1,19 +1,35 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmod, copyFile, mkdtemp, mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { homedir, tmpdir } from 'node:os';
+import { chmod, copyFile, mkdtemp, mkdir, readFile, rename, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { capturePosixTarget, verifyPosixTarget } from '../installer-path.mjs';
 
 const installer = fileURLToPath(new URL('../install.mjs', import.meta.url));
 
+test('standalone manifest includes local JavaScript imports', async () => {
+  const sourceRoot = path.dirname(installer);
+  const manifest = JSON.parse(await readFile(path.join(sourceRoot, 'install-files.json'), 'utf8'));
+  const included = new Set(manifest);
+  for (const file of manifest.filter(name => /\.[cm]?js$/.test(name))) {
+    const code = await readFile(path.join(sourceRoot, file), 'utf8');
+    const imports = code.matchAll(/(?:\bfrom\s*|\bimport\s*\(?\s*|\brequire\s*\(\s*)['"](\.[^'"]+)['"]/g);
+    for (const [, relative] of imports) {
+      const imported = path.posix.normalize(path.posix.join(path.posix.dirname(file), relative));
+      assert.ok(included.has(imported), `${file} imports ${imported}, which is missing from install-files.json`);
+    }
+  }
+});
+
 async function fixture() {
-  const root = await mkdtemp(path.join(process.platform === 'win32' ? homedir() : tmpdir(), '.kinode-install-test-'));
+  const root = await mkdtemp(path.join(homedir(), '.kinode-install-test-'));
   const source = path.join(root, 'source');
   const target = path.join(root, 'target');
   await mkdir(source);
   await copyFile(installer, path.join(source, 'install.mjs'));
+  await copyFile(fileURLToPath(new URL('../installer-path.mjs', import.meta.url)), path.join(source, 'installer-path.mjs'));
   await writeFile(path.join(source, 'package.json'), JSON.stringify({ name: 'install-fixture', version: '1.0.0', private: true }));
   await writeFile(path.join(source, 'package-lock.json'), JSON.stringify({ name: 'install-fixture', version: '1.0.0', lockfileVersion: 3, packages: { '': { name: 'install-fixture', version: '1.0.0' } } }));
   const fakeNpm = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -102,6 +118,55 @@ $configRules = @($configAcl.GetAccessRules($true, $true, [Security.Principal.Sec
     const trusted = new Set([inspected.current, 'S-1-5-18', 'S-1-5-32-544']);
     assert.deepEqual(new Set(inspected.rules.map(rule => rule.sid)), trusted);
     assert.deepEqual(new Set(inspected.configSids), trusted);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('POSIX installer rejects a parent writable by another user', { skip: process.platform === 'win32' }, async () => {
+  const { root, source } = await fixture();
+  try {
+    const shared = path.join(root, 'shared');
+    const target = path.join(shared, 'target');
+    await mkdir(shared);
+    await chmod(shared, 0o777);
+    const result = run(source, target);
+    assert.equal(result.status, 1, result.stderr || result.error?.message);
+    assert.match(result.stderr, /Unsafe installation directory: a parent is writable/);
+    await assert.rejects(stat(target), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('POSIX installer rejects a symlink in the parent path', { skip: process.platform === 'win32' }, async () => {
+  const { root, source } = await fixture();
+  try {
+    const real = path.join(root, 'real');
+    const linked = path.join(root, 'linked');
+    await mkdir(real);
+    await symlink(real, linked, 'dir');
+    const result = run(source, path.join(linked, 'target'));
+    assert.equal(result.status, 1, result.stderr || result.error?.message);
+    assert.match(result.stderr, /Unsafe installation directory: a parent is not a real directory/);
+    await assert.rejects(stat(path.join(real, 'target')), { code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('POSIX target identity check rejects symlink and directory replacement', { skip: process.platform === 'win32' }, async () => {
+  const { root, target } = await fixture();
+  try {
+    await mkdir(target, { mode: 0o700 });
+    const original = await capturePosixTarget(target);
+    const moved = path.join(root, 'moved');
+    await rename(target, moved);
+    await symlink(moved, target, 'dir');
+    await assert.rejects(verifyPosixTarget(target, original), /Unsafe installation directory/);
+    await unlink(target);
+    await mkdir(target, { mode: 0o700 });
+    await assert.rejects(verifyPosixTarget(target, original), /target was replaced/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

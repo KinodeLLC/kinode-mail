@@ -22,6 +22,7 @@ import { createSessionStore } from './session-store.js';
 import { createAuthLimiter } from './auth-limiter.js';
 import { matchesComposeMailbox, snapshotMailbox } from './compose-mailbox.js';
 import { MessageLimitError, createMessageWorkLimiter, fetchBoundedMessage, parseBoundedMessage } from './message-limits.js';
+import { ImapBusyError, createImapAdmission, createUnreadPoller } from './imap-work.js';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -35,6 +36,8 @@ const sessionStore = createSessionStore({ origin: config.origin });
 const { sessions } = sessionStore;
 const authLimiter = createAuthLimiter();
 const messageWork = createMessageWorkLimiter();
+const imapAdmission = createImapAdmission();
+const unreadPoller = createUnreadPoller();
 const addressRe = /^[a-z0-9][a-z0-9._+-]{0,63}@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024, files: 3, fields: 20, fieldSize: 2 * 1024 * 1024, parts: 24 } }).array('attachments', 3);
 const mailboxSettingsDir = path.join(dataDir, 'mailbox-settings');
@@ -126,10 +129,12 @@ function imap(mail) {
   return client;
 }
 async function withImap(mail, fn) {
-  const client = imap(mail);
-  await client.connect();
-  try { if (fn) return await fn(await folderClient(client)); }
-  finally { await client.logout().catch(() => {}); }
+  return imapAdmission.run(mail.address, async () => {
+    const client = imap(mail);
+    await client.connect();
+    try { if (fn) return await fn(await folderClient(client)); }
+    finally { await client.logout().catch(() => {}); }
+  });
 }
 function validAddress(v) { return addressRe.test(v) && v.length <= 254; }
 function loginPage(req, title, address = '', message = '', designId) {
@@ -203,7 +208,7 @@ app.post('/mail/login', checkCsrf, authLimit('mail', req => req.body.address, fa
     } catch { console.error('Could not refresh passkey mailbox access'); }
     res.redirect('/mail');
   }
-  catch { countFail(req); sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Check the email address and password, then try again.', 401); }
+  catch (error) { if (error instanceof ImapBusyError) return sendLoginPage(req, res, 'Sign in to your mailbox', address, error.message, 503); countFail(req); sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Check the email address and password, then try again.', 401); }
 }));
 app.get('/mail/passkeys', requireMailJson, async (req, res) => {
   const record = await loadPasskeyRecord(req.session.mail.address);
@@ -216,7 +221,7 @@ app.post('/mail/passkeys/register/options', requireMailJson, checkJsonCsrf, auth
   const password = String(req.body.password || '');
   if (!password || password.length > 1024) return res.status(400).json({ error: 'Enter your mailbox password to add a key.' });
   try { await withImap({ address, password }); }
-  catch { countFail(req); return res.status(401).json({ error: 'The mailbox password was incorrect.' }); }
+  catch (error) { if (error instanceof ImapBusyError) return res.status(503).json({ error: error.message }); countFail(req); return res.status(401).json({ error: 'The mailbox password was incorrect.' }); }
   clearFail(req);
   req.session.mail.password = password;
   const record = await loadPasskeyRecord(address);
@@ -280,7 +285,7 @@ app.post('/mail/passkeys/auth/verify', checkJsonCsrf, authLimit('passkey-auth', 
     if (!sessionStore.canAddMailbox(pending.address, req.sessionId)) return res.status(429).json({ error: 'Too many active sessions for this mailbox. Sign out on another device and try again.' });
     finishMailLogin(req, res, pending.address, password);
     res.json({ ok: true });
-  } catch { countFail(req); res.status(401).json({ error: 'Could not verify this passkey or security key.' }); }
+  } catch (error) { if (error instanceof ImapBusyError) return res.status(503).json({ error: error.message }); countFail(req); res.status(401).json({ error: 'Could not verify this passkey or security key.' }); }
 }));
 app.post('/mail/passkeys/remove', requireMailJson, checkJsonCsrf, async (req, res) => {
   const id = String(req.body.id || '');
@@ -578,9 +583,10 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, mailS
   } else {
     reader = `<div class="reader-empty"><div class="empty-art"><div class="empty-letter"></div><div class="empty-envelope"></div></div><h2>Select a message to read</h2><p>Choose an email from the list, or start a new one.</p><a class="empty-compose" href="/mail/compose">${icon('compose', 17)} New message</a></div>`;
   }
+  if (selected && req.path === '/mail/message' && !selected.mail._flags?.has('\\Seen')) reader = `<span hidden data-mark-read data-folder="${esc(folder)}" data-uid="${selected.uid}" data-mailbox="${esc(req.session.mail.address)}" data-csrf="${esc(req.session.csrf)}"></span>` + reader;
   const notice = req.query.message ? `<div class="mail-notice">${esc(String(req.query.message).slice(0, 180))}</div>` : '';
   const toolbar = ribbonChrome(req, folder, data, selected);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261212-inboxscroll1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261207-ribbon"><link rel="stylesheet" href="/accounts.css?v=20261212-accountunread1"><link rel="stylesheet" href="/mail-list.css?v=20261212-unreaddot1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/message-view.css?v=20261212-messageview1"><link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req, data.unread.inbox || 0)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${folderActionControls(req, trashPath)}${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261212-messageview1" defer></script><script src="/accounts.js?v=20261212-accountunread1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261126-logincompact1" defer></script><script src="/mail-alerts.js?v=20261212-arrival1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}</body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261212-inboxscroll1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/ribbon.css?v=20261207-ribbon"><link rel="stylesheet" href="/accounts.css?v=20261212-accountunread1"><link rel="stylesheet" href="/mail-list.css?v=20261212-unreaddot1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/message-view.css?v=20261212-messageview1"><link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}" data-mailbox="${esc(req.session.mail.address)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req, data.unread.inbox || 0)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${listHtml}<section class="reader-pane">${reader}</section></div></div>${folderActionControls(req, trashPath)}${req.path === '/mail/settings' ? settingsPanel(req, folder, mailSettings || { signature: "" }) : ''}<script src="/preferences.js?v=20261126-logincompact1" defer></script><script src="/ribbon.js?v=20261212-messageview1" defer></script><script src="/accounts.js?v=20261212-accountunread1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261213-readintent1" defer></script><script src="/mail-alerts.js?v=20261212-arrival1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}</body></html>`;
 }
 app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX'); const data = await folderData(req.session.mail, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
 app.get('/mail/inbox-status', requireMailJson, async (req, res) => {
@@ -594,12 +600,17 @@ app.get('/mail/account-unread', requireMailJson, async (req, res) => {
   const current = req.session.mail;
   if (req.get('X-Kinode-Mailbox') !== encodeURIComponent(current.address)) return res.sendStatus(409);
   const accounts = Object.values(req.session.mailAccounts || {}).filter(account => account?.address && account.password).slice(0, 10);
-  const entries = await Promise.all(accounts.map(async account => {
-    try {
-      const status = await withImap(account, client => client.status('INBOX', { unseen: true }));
-      return [account.address, Number(status.unseen) || 0];
-    } catch { return [account.address, null]; }
-  }));
+  const key = accounts.map(account => account.address).join('\0');
+  const entries = await unreadPoller.read(req.session, key, async () => {
+    const result = [];
+    for (const account of accounts) {
+      try {
+        const status = await withImap(account, client => client.status('INBOX', { unseen: true }));
+        result.push([account.address, Number(status.unseen) || 0]);
+      } catch { result.push([account.address, null]); }
+    }
+    return result;
+  });
   if (current !== req.session.mail) return res.sendStatus(409);
   res.set('Cache-Control', 'no-store').json({ counts: Object.fromEntries(entries) });
 });
@@ -624,7 +635,7 @@ function addressText(list) { return (list || []).map(x => x.name ? `${x.name} <$
 async function getParsed(mail, folder, uid) {
   return messageWork.run(mail.address, () => withImap(mail, async client => {
     const lock = await client.getMailboxLock(folder);
-    try { const message = await fetchBoundedMessage(client, uid, { flags: true }); const parsed = await parseBoundedMessage(message.source); await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }); parsed._flags = new Set([...(message.flags || []), '\\Seen']); return parsed; }
+    try { const message = await fetchBoundedMessage(client, uid, { flags: true }); const parsed = await parseBoundedMessage(message.source); parsed._flags = message.flags || new Set(); return parsed; }
     finally { lock.release(); }
   }));
 }
@@ -644,6 +655,21 @@ app.get('/mail/message', requireMail, async (req, res) => {
   const m = await getParsed(req.session.mail, folder, uid);
   const data = await folderData(req.session.mail, folder);
   res.type('html').send(mailWorkspace(req, folder, data, { uid, mail: m }));
+});
+app.post('/mail/mark-read', requireMailJson, checkJsonCsrf, async (req, res) => {
+  const mail = req.session.mail;
+  const folder = String(req.body.folder || 'INBOX');
+  const uid = Number(req.body.uid);
+  if (req.body.mailbox !== mail.address || !Number.isSafeInteger(uid) || uid < 1 || folder.length > 255) return res.sendStatus(400);
+  await withImap(mail, async client => {
+    const lock = await client.getMailboxLock(folder);
+    try {
+      if (req.session.mail !== mail) return;
+      await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true });
+    } finally { lock.release(); }
+  });
+  if (req.session.mail !== mail) return res.sendStatus(409);
+  res.sendStatus(204);
 });
 app.get('/mail/original', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
@@ -926,6 +952,7 @@ app.use((error, req, res, next) => {
   console.error(error?.message || error);
   if (res.headersSent) return next(error);
   if (error instanceof MessageLimitError) return sendPage(req, res, 'Message unavailable', `<p>${esc(error.message)}</p><p><a href="/mail">Back to mail</a></p>`, '', error.status);
+  if (error instanceof ImapBusyError) return sendPage(req, res, 'Mail server busy', `<p>${esc(error.message)}</p><p><a href="/mail">Back to mail</a></p>`, '', 503);
   if (error instanceof multer.MulterError) return sendPage(req, res, 'Attachment limit', '<p>Attach up to three files, each no larger than 4 MB, and try again.</p><p><a href="/mail/compose">Back to compose</a></p>', '', 400);
   sendPage(req, res, 'Mail error', '<p>Could not complete the request. Please try again.</p><p><a href="/">Home</a></p>', '', 500);
 });
