@@ -20,10 +20,11 @@ import { installFolderActions, localHmailEmpty, trashFolder } from './folder-act
 import { findSavedDraftUid } from './draft-uid.js';
 import { createSessionStore } from './session-store.js';
 import { createAuthLimiter } from './auth-limiter.js';
+import { createTrustedBrowserStore } from './trusted-browser.js';
 import { matchesComposeMailbox, snapshotMailbox } from './compose-mailbox.js';
 import { MessageLimitError, createMessageWorkLimiter, fetchBoundedMessage, parseBoundedMessage } from './message-limits.js';
 import { ImapBusyError, createImapAdmission, createUnreadPoller } from './imap-work.js';
-import { budgetEnvelopeRows } from './envelope-budget.js';
+import { budgetEnvelopeRows, ENVELOPE_IMAP_LIMITS, EnvelopeLimitError, fetchBoundedEnvelopeRows } from './envelope-budget.js';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -36,6 +37,7 @@ if (bundled && process.env.KINODE_MAIL_BUNDLED_HMAIL !== '1') throw new Error('B
 const sessionStore = createSessionStore({ origin: config.origin });
 const { sessions } = sessionStore;
 const authLimiter = createAuthLimiter();
+const trustedBrowsers = createTrustedBrowserStore({ secure: () => config.origin.startsWith('https:') });
 const passkeyChallengeLimiter = createAuthLimiter({ maxIpAttempts: 600 });
 const messageWork = createMessageWorkLimiter();
 const imapAdmission = createImapAdmission();
@@ -99,9 +101,11 @@ async function requireAdmin(req, res, next) {
 }
 function requireMail(req, res, next) { if (!req.session.mail) return res.redirect('/mail/login'); next(); }
 function requireMailJson(req, res, next) { if (!req.session.mail) return res.status(401).json({ error: 'Session expired. Log in again.' }); next(); }
-function authLimit(realm, principal, json, handler, limiter = authLimiter) {
+function authLimit(realm, principal, json, handler, limiter = authLimiter, allowTrusted = false) {
   return async (req, res) => {
-    const attempt = limiter.enter(req.ip, realm, principal(req));
+    const name = principal(req);
+    const trustedKey = allowTrusted ? trustedBrowsers.claim(req, realm, name) : undefined;
+    const attempt = limiter.enter(req.ip, realm, name, { trustedKey });
     if (!attempt.allowed) {
       const message = attempt.reason === 'busy' ? 'Too many sign-ins in progress. Try again shortly.' : 'Too many attempts. Try again in 15 minutes.';
       return json ? res.status(429).json({ error: message }) : sendPage(req, res, 'Too many attempts', `<p>${message}</p>`, '', 429);
@@ -123,18 +127,20 @@ async function revokeMailboxSessions(address, deleted = false) {
       sessionStore.reclassify(id);
     }
     await removePasskeyRecord(address);
+    trustedBrowsers.revoke('mail', address);
+    trustedBrowsers.revoke('passkey-auth', address);
   });
   if (deleted) await unlink(mailboxSettingsPath(address)).catch(error => { if (error.code !== 'ENOENT') throw error; });
 }
 
-function imap(mail) {
-  const client = new ImapFlow({ ...transportSettings(config, 'imap'), auth: { user: mail.address, pass: mail.password }, logger: false, socketTimeout: 15000 });
+function imap(mail, limits = {}) {
+  const client = new ImapFlow({ ...transportSettings(config, 'imap'), ...limits, auth: { user: mail.address, pass: mail.password }, logger: false, socketTimeout: 15000 });
   client.on('error', () => {});
   return client;
 }
-async function withImap(mail, fn) {
+async function withImap(mail, fn, limits = {}) {
   return imapAdmission.run(mail.address, async () => {
-    const client = imap(mail);
+    const client = imap(mail, limits);
     await client.connect();
     try { if (fn) return await fn(await folderClient(client)); }
     finally { await client.logout().catch(() => {}); }
@@ -185,7 +191,7 @@ app.use((req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
   next();
 });
-installAdmin(app, { config, esc, csrfInput, checkCsrf, authLimit, countFail, clearFail, requireAdmin, sendPage, revokeMailboxSessions, rotateSession: sessionStore.rotate, reclassifySession: sessionStore.reclassify });
+installAdmin(app, { config, esc, csrfInput, checkCsrf, authLimit, countFail, clearFail, requireAdmin, sendPage, revokeMailboxSessions, rotateSession: sessionStore.rotate, reclassifySession: sessionStore.reclassify, markTrustedBrowser: trustedBrowsers.issue });
 app.get('/admin/preview/login/:design', requireAdmin, (req, res) => {
   if (!loginDesigns.some(design => design.id === req.params.design)) return res.sendStatus(404);
   return res.type('html').send(loginPage(req, 'Sign in to your mailbox', '', '', req.params.design));
@@ -198,6 +204,7 @@ function finishMailLogin(req, res, address, password) {
   req.session.mail = req.session.mailAccounts[address];
   sessionStore.rotate(req, res);
   clearFail(req);
+  trustedBrowsers.issue(req, res, 'mail', address, ['passkey-auth']);
 }
 app.post('/mail/login', checkCsrf, authLimit('mail', req => req.body.address, false, async (req, res) => {
   const address = String(req.body.address || '').trim().toLowerCase(), password = String(req.body.password || '');
@@ -215,7 +222,7 @@ app.post('/mail/login', checkCsrf, authLimit('mail', req => req.body.address, fa
     res.redirect('/mail');
   }
   catch (error) { if (error instanceof ImapBusyError) return sendLoginPage(req, res, 'Sign in to your mailbox', address, error.message, 503); countFail(req); sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Check the email address and password, then try again.', 401); }
-}));
+}, undefined, true));
 app.get('/mail/passkeys', requireMailJson, async (req, res) => {
   const record = await loadPasskeyRecord(req.session.mail.address);
   res.json({ credentials: record.credentials.map(({ id, name, rpID, createdAt }) => ({ id, name, rpID, createdAt })) });
@@ -299,7 +306,7 @@ app.post('/mail/passkeys/auth/verify', checkJsonCsrf, authLimit('passkey-auth', 
       res.json({ ok: true });
     });
   } catch (error) { if (error instanceof ImapBusyError) return res.status(503).json({ error: error.message }); countFail(req); res.status(401).json({ error: 'Could not verify this passkey or security key.' }); }
-}));
+}, undefined, true));
 app.post('/mail/passkeys/remove', requireMailJson, checkJsonCsrf, async (req, res) => {
   const id = String(req.body.id || '');
   const address = req.session.mail.address;
@@ -382,6 +389,7 @@ async function ensureFolders(client) {
   return client.list();
 }
 async function folderData(mail, folder) {
+  const recentSequences = count => Array.from({ length: Math.min(75, count) }, (_, index) => Math.max(1, count - 74) + index);
   return withImap(mail, async client => {
     const folders = await ensureFolders(client);
     const virtual = folder === 'Starred' || folder === 'All Mail';
@@ -400,11 +408,11 @@ async function folderData(mail, folder) {
           if (folder === 'Starred') {
             const ids = await client.search({ flagged: true }, { uid: true });
             count += ids.length;
-            if (ids.length) messages.push(...(await client.fetchAll(ids.slice(-75).join(','), { uid: true, envelope: true, flags: true, internalDate: true }, { uid: true })).map(message => ({ ...message, sourceFolder: entry.path })));
+            if (ids.length) messages.push(...await fetchBoundedEnvelopeRows(client, ids.slice(-75), { uid: true, sourceFolder: entry.path }));
           } else {
             const exists = client.mailbox.exists;
             count += exists;
-            if (exists) messages.push(...(await client.fetchAll(`${Math.max(1, exists - 74)}:*`, { uid: true, envelope: true, flags: true, internalDate: true })).map(message => ({ ...message, sourceFolder: entry.path })));
+            if (exists) messages.push(...await fetchBoundedEnvelopeRows(client, recentSequences(exists), { sourceFolder: entry.path }));
           }
         } finally { lock.release(); }
       }
@@ -414,10 +422,10 @@ async function folderData(mail, folder) {
     const lock = await client.getMailboxLock(folder, { readOnly: true });
     try {
       const count = client.mailbox.exists;
-      const messages = count ? await client.fetchAll(`${Math.max(1, count - 74)}:*`, { uid: true, envelope: true, flags: true, internalDate: true }) : [];
+      const messages = count ? await fetchBoundedEnvelopeRows(client, recentSequences(count)) : [];
       return { folders, count, unread, messages: budgetEnvelopeRows(messages.reverse()) };
     } finally { lock.release(); }
-  });
+  }, ENVELOPE_IMAP_LIMITS);
 }
 function cleanComposeHtml(html) {
   return sanitizeHtml(String(html || ''), {
@@ -967,9 +975,10 @@ app.use((error, req, res, next) => {
   console.error(error?.message || error);
   if (res.headersSent) return next(error);
   if (error instanceof MessageLimitError) return sendPage(req, res, 'Message unavailable', `<p>${esc(error.message)}</p><p><a href="/mail">Back to mail</a></p>`, '', error.status);
+  if (error instanceof EnvelopeLimitError) return sendPage(req, res, 'Message list unavailable', `<p>${esc(error.message)}</p><p><a href="/mail">Back to mail</a></p>`, '', error.status);
   if (error instanceof ImapBusyError) return sendPage(req, res, 'Mail server busy', `<p>${esc(error.message)}</p><p><a href="/mail">Back to mail</a></p>`, '', 503);
   if (error instanceof multer.MulterError) return sendPage(req, res, 'Attachment limit', '<p>Attach up to three files, each no larger than 4 MB, and try again.</p><p><a href="/mail/compose">Back to compose</a></p>', '', 400);
   sendPage(req, res, 'Mail error', '<p>Could not complete the request. Please try again.</p><p><a href="/">Home</a></p>', '', 500);
 });
-setInterval(() => { sessionStore.prune(); authLimiter.prune(); passkeyChallengeLimiter.prune(); messageWork.prune(); }, 60000).unref();
+setInterval(() => { sessionStore.prune(); authLimiter.prune(); passkeyChallengeLimiter.prune(); trustedBrowsers.prune(); messageWork.prune(); }, 60000).unref();
 app.listen(config.port, config.bind, () => console.log('Webmail listening on ' + config.bind + ':' + config.port));

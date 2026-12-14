@@ -49,6 +49,7 @@ test('health stays stateless and admin login replaces its anonymous session', as
       body: new URLSearchParams({ username: 'admin', password: 'test-only-example-password', csrf })
     });
     assert.equal(success.status, 302);
+    assert.match(success.headers.getSetCookie().find(value => value.startsWith('kmsknown=')) || '', /^kmsknown=[A-Za-z0-9_-]{43}; HttpOnly; SameSite=Strict; Path=\/; Max-Age=/);
     const newCookie = success.headers.get('set-cookie')?.split(';', 1)[0];
     assert.ok(newCookie && newCookie !== oldCookie);
     const oldSession = await fetch(base + '/admin', { headers: { cookie: oldCookie }, redirect: 'manual' });

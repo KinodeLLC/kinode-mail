@@ -78,6 +78,7 @@
   "public/ribbon.js",
   "server.js",
   "session-store.js",
+  "trusted-browser.js",
   "setup.js",
   "test/appearance.test.js",
   "test/auth-limiter.test.js",
@@ -87,6 +88,7 @@
   "test/folders.test.js",
   "test/install.test.js",
   "test/message-limits.test.js",
+  "test/passkey-options.test.js",
   "test/imap-work.test.js",
   "test/envelope-budget.test.js",
   "test/read-intent.test.js",
@@ -94,5 +96,6 @@
   "test/session-store.test.js",
   "test/server-security.test.js",
   "test/themes.test.js",
+  "test/trusted-browser.test.js",
   "themes.js"
 ]
