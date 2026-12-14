@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { renderMessageHtml } from '../message-render.js';
+import { MAX_INLINED_HTML_BYTES, renderMessageHtml } from '../message-render.js';
 
 function contrastAgainstPane(hex) {
   const luminance = color => {
@@ -35,6 +35,15 @@ test('HTML mail keeps layout, styles, and CID images on a dark reading pane', ()
   assert.match(result.styles, /@media\(max-width:600px\)/);
   assert.match(result.styles, /background-image:url\("https:\/\/example.test\/banner.png"\)/);
   assert.doesNotMatch(result.styles + result.body, /@import|background:#fff|background-color:white|<script|alert\(1\)/);
+});
+
+test('repeated CID references stay within the expanded HTML budget', () => {
+  const content = Buffer.alloc(512 * 1024, 97);
+  const html = '<img src="cid:repeat@example">'.repeat(80);
+  const result = renderMessageHtml({ html, attachments: [{ contentId: '<repeat@example>', contentType: 'image/png', content }] });
+  const inlined = (result.body.match(/data:image\/png;base64,/g) || []).length;
+  assert.ok(inlined > 1 && inlined < 80, `expected a bounded subset of 80 CID references, got ${inlined}`);
+  assert.ok(Buffer.byteLength(result.body, 'utf8') <= MAX_INLINED_HTML_BYTES + 1024);
 });
 
 test('HTML mail blocks active content and unsafe image URLs', () => {

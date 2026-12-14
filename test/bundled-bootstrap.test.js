@@ -48,6 +48,10 @@ test('bundled entrypoint serves local setup and closes it once configured', asyn
     assert.ok(csrf);
     const invalid = await fetch(base + '/setup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ csrf, adminPassword: 'test-only', domain: 'invalid', address: 'a@invalid', mailboxPassword: 'test-only-password' }) });
     assert.equal(invalid.status, 400);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const malformed = await fetch(base + '/setup', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ csrf, adminPassword: 'test-only', domain: 'invalid' }) });
+      assert.equal(malformed.status, 400, 'malformed setup input must not lock out the local administrator');
+    }
     process.env.MAIL_DATA_DIR = directory;
     const { defaults, initializeBundled } = await import('../config.js');
     await initializeBundled({ ...defaults, imapHost: '127.0.0.1', imapMode: 'plain', imapPort: 143, smtpHost: '127.0.0.1', smtpMode: 'plain', smtpPort: 25 });

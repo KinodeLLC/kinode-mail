@@ -6,7 +6,7 @@ import path from 'node:path';
 
 process.env.MAIL_DATA_DIR = await mkdtemp(path.join(tmpdir(), 'kinode-bundled-test-'));
 const { defaults, initializeBundled, readConfig, settings, transportSettings } = await import('../config.js');
-const { isDirectLoopback, isSetupHost } = await import('../bundled-security.js');
+const { createSetupFailureLimiter, createSetupProbe, isDirectLoopback, isSetupHost } = await import('../bundled-security.js');
 after(() => rm(process.env.MAIL_DATA_DIR, { recursive: true, force: true }));
 
 test('local bundled transport supports hMailServer default listeners without allowing remote plaintext', () => {
@@ -26,6 +26,47 @@ test('setup checks the direct socket and local host, ignoring forwarded addresse
   assert.equal(isDirectLoopback({ socket: { remoteAddress: '198.51.100.10' }, headers: { 'x-forwarded-for': '127.0.0.1' } }), false);
   assert.equal(isSetupHost('127.0.0.1:8080', 8080), true);
   assert.equal(isSetupHost('mail.example.org:8080', 8080), false);
+});
+
+test('bad setup passwords have a short retry delay instead of a long lockout', () => {
+  let time = 0;
+  const limiter = createSetupFailureLimiter({ now: () => time });
+  for (let attempt = 0; attempt < 7; attempt++) {
+    limiter.fail('127.0.0.1');
+    assert.equal(limiter.blocked('127.0.0.1'), false);
+  }
+  limiter.fail('127.0.0.1');
+  assert.equal(limiter.blocked('127.0.0.1'), true);
+  time = 30000;
+  assert.equal(limiter.blocked('127.0.0.1'), false);
+  limiter.fail('127.0.0.1');
+  assert.equal(limiter.blocked('127.0.0.1'), true);
+  time += 15 * 60 * 1000 + 1;
+  assert.equal(limiter.blocked('127.0.0.1'), false);
+  limiter.fail('127.0.0.1');
+  assert.equal(limiter.blocked('127.0.0.1'), false);
+  limiter.clear('127.0.0.1');
+});
+
+test('setup health probes reject overlapping work and cache both outcomes briefly', async () => {
+  let time = 0, calls = 0, finish;
+  const probe = createSetupProbe(() => { calls++; return new Promise(resolve => { finish = resolve; }); }, { now: () => time });
+  const first = probe(), second = probe();
+  await Promise.resolve();
+  assert.equal(calls, 1);
+  assert.equal(await second, null);
+  finish(false);
+  assert.equal(await first, false);
+  assert.equal(await probe(), false);
+  assert.equal(calls, 1);
+  time = 5001;
+  const next = probe();
+  await Promise.resolve();
+  assert.equal(calls, 2);
+  finish(true);
+  assert.equal(await next, true);
+  assert.equal(await probe(), true);
+  assert.equal(calls, 2);
 });
 
 test('bundled setup creates one config without saving either Administrator or mailbox password', async () => {

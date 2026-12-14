@@ -6,7 +6,7 @@ import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
 import multer from 'multer';
 import { generateAuthenticationOptions, generateRegistrationOptions, verifyAuthenticationResponse, verifyRegistrationResponse } from '@simplewebauthn/server';
-import { loadPasskeyRecord, protectPassword, relyingParty, removePasskeyRecord, savePasskeyRecord, unprotectPassword } from './passkeys.js';
+import { loadPasskeyRecord, protectPassword, relyingParty, removePasskeyRecord, savePasskeyRecord, unprotectPassword, withPasskeyRecordLock } from './passkeys.js';
 import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile, unlink } from 'node:fs/promises';
 import { installAdmin } from './admin.js';
@@ -23,6 +23,7 @@ import { createAuthLimiter } from './auth-limiter.js';
 import { matchesComposeMailbox, snapshotMailbox } from './compose-mailbox.js';
 import { MessageLimitError, createMessageWorkLimiter, fetchBoundedMessage, parseBoundedMessage } from './message-limits.js';
 import { ImapBusyError, createImapAdmission, createUnreadPoller } from './imap-work.js';
+import { budgetEnvelopeRows } from './envelope-budget.js';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -35,6 +36,7 @@ if (bundled && process.env.KINODE_MAIL_BUNDLED_HMAIL !== '1') throw new Error('B
 const sessionStore = createSessionStore({ origin: config.origin });
 const { sessions } = sessionStore;
 const authLimiter = createAuthLimiter();
+const passkeyChallengeLimiter = createAuthLimiter({ maxIpAttempts: 600 });
 const messageWork = createMessageWorkLimiter();
 const imapAdmission = createImapAdmission();
 const unreadPoller = createUnreadPoller();
@@ -97,29 +99,31 @@ async function requireAdmin(req, res, next) {
 }
 function requireMail(req, res, next) { if (!req.session.mail) return res.redirect('/mail/login'); next(); }
 function requireMailJson(req, res, next) { if (!req.session.mail) return res.status(401).json({ error: 'Session expired. Log in again.' }); next(); }
-function authLimit(realm, principal, json, handler) {
+function authLimit(realm, principal, json, handler, limiter = authLimiter) {
   return async (req, res) => {
-    const attempt = authLimiter.enter(req.ip, realm, principal(req));
+    const attempt = limiter.enter(req.ip, realm, principal(req));
     if (!attempt.allowed) {
       const message = attempt.reason === 'busy' ? 'Too many sign-ins in progress. Try again shortly.' : 'Too many attempts. Try again in 15 minutes.';
       return json ? res.status(429).json({ error: message }) : sendPage(req, res, 'Too many attempts', `<p>${message}</p>`, '', 429);
     }
     req.authAttempt = attempt;
     try { await handler(req, res); }
-    finally { authLimiter.release(attempt); }
+    finally { limiter.release(attempt); }
   };
 }
 function countFail(req) { authLimiter.fail(req.authAttempt); }
 function clearFail(req) { authLimiter.succeed(req.authAttempt); }
 async function revokeMailboxSessions(address, deleted = false) {
-  for (const [id, session] of sessions) {
-    delete session.mailAccounts?.[address];
-    if (session.mail?.address === address) delete session.mail;
-    if (session.passkeyAuthentication?.address === address) delete session.passkeyAuthentication;
-    if (session.passkeyRegistration?.address === address) delete session.passkeyRegistration;
-    sessionStore.reclassify(id);
-  }
-  await removePasskeyRecord(address);
+  await withPasskeyRecordLock(address, async () => {
+    for (const [id, session] of sessions) {
+      delete session.mailAccounts?.[address];
+      if (session.mail?.address === address) delete session.mail;
+      if (session.passkeyAuthentication?.address === address) delete session.passkeyAuthentication;
+      if (session.passkeyRegistration?.address === address) delete session.passkeyRegistration;
+      sessionStore.reclassify(id);
+    }
+    await removePasskeyRecord(address);
+  });
   if (deleted) await unlink(mailboxSettingsPath(address)).catch(error => { if (error.code !== 'ENOENT') throw error; });
 }
 
@@ -203,8 +207,10 @@ app.post('/mail/login', checkCsrf, authLimit('mail', req => req.body.address, fa
     if (!sessionStore.canAddMailbox(address, req.sessionId)) return sendLoginPage(req, res, 'Sign in to your mailbox', address, 'Too many active sessions for this mailbox. Sign out on another device and try again.', 429);
     finishMailLogin(req, res, address, password);
     try {
-      const record = await loadPasskeyRecord(address);
-      if (record.credentials.length) { record.secret = await protectPassword(address, password); await savePasskeyRecord(address, record); }
+      await withPasskeyRecordLock(address, async () => {
+        const record = await loadPasskeyRecord(address);
+        if (record.credentials.length) { record.secret = await protectPassword(address, password); await savePasskeyRecord(address, record); }
+      });
     } catch { console.error('Could not refresh passkey mailbox access'); }
     res.redirect('/mail');
   }
@@ -239,22 +245,25 @@ app.post('/mail/passkeys/register/options', requireMailJson, checkJsonCsrf, auth
   res.json(options);
 }));
 app.post('/mail/passkeys/register/verify', requireMailJson, checkJsonCsrf, authLimit('passkey-register', req => req.session.mail.address, true, async (req, res) => {
-  const pending = req.session.passkeyRegistration;
-  delete req.session.passkeyRegistration;
-  if (!pending || pending.expires < Date.now() || pending.address !== req.session.mail.address) return res.status(400).json({ error: 'Passkey setup expired. Try again.' });
-  const rp = relyingParty(req);
-  if (!rp || rp.rpID !== pending.rpID) return res.status(400).json({ error: 'Passkey setup must finish on the same mail address.' });
+  const address = req.session.mail.address;
   try {
-    const result = await verifyRegistrationResponse({ response: req.body.response, expectedChallenge: pending.challenge, expectedOrigin: pending.origin, expectedRPID: pending.rpID, requireUserVerification: true });
-    if (!result.verified || !result.registrationInfo) throw new Error('Registration was not verified');
-    const { credential } = result.registrationInfo;
-    const record = await loadPasskeyRecord(pending.address);
-    if (record.credentials.some(key => key.id === credential.id)) return res.status(409).json({ error: 'This key is already registered.' });
-    record.credentials.push({ id: credential.id, name: pending.kind === 'securityKey' ? 'Security key' : 'Passkey', rpID: pending.rpID, publicKey: Buffer.from(credential.publicKey).toString('base64url'), counter: credential.counter, transports: credential.transports || [], createdAt: new Date().toISOString() });
-    record.secret = await protectPassword(pending.address, req.session.mail.password);
-    await savePasskeyRecord(pending.address, record);
-    clearFail(req);
-    res.json({ ok: true });
+    await withPasskeyRecordLock(address, async () => {
+      const pending = req.session.passkeyRegistration;
+      delete req.session.passkeyRegistration;
+      if (!pending || pending.expires < Date.now() || pending.address !== req.session.mail?.address) return res.status(400).json({ error: 'Passkey setup expired. Try again.' });
+      const rp = relyingParty(req);
+      if (!rp || rp.rpID !== pending.rpID) return res.status(400).json({ error: 'Passkey setup must finish on the same mail address.' });
+      const result = await verifyRegistrationResponse({ response: req.body.response, expectedChallenge: pending.challenge, expectedOrigin: pending.origin, expectedRPID: pending.rpID, requireUserVerification: true });
+      if (!result.verified || !result.registrationInfo) throw new Error('Registration was not verified');
+      const { credential } = result.registrationInfo;
+      const record = await loadPasskeyRecord(pending.address);
+      if (record.credentials.some(key => key.id === credential.id)) return res.status(409).json({ error: 'This key is already registered.' });
+      record.credentials.push({ id: credential.id, name: pending.kind === 'securityKey' ? 'Security key' : 'Passkey', rpID: pending.rpID, publicKey: Buffer.from(credential.publicKey).toString('base64url'), counter: credential.counter, transports: credential.transports || [], createdAt: new Date().toISOString() });
+      record.secret = await protectPassword(pending.address, req.session.mail.password);
+      await savePasskeyRecord(pending.address, record);
+      clearFail(req);
+      res.json({ ok: true });
+    });
   } catch { countFail(req); res.status(400).json({ error: 'Could not verify this passkey or security key. Try again.' }); }
 }));
 app.post('/mail/passkeys/auth/options', checkJsonCsrf, authLimit('passkey-auth', req => req.body.address, true, async (req, res) => {
@@ -264,38 +273,44 @@ app.post('/mail/passkeys/auth/options', checkJsonCsrf, authLimit('passkey-auth',
   const options = await generateAuthenticationOptions({ rpID: rp.rpID, allowCredentials: [], userVerification: 'required' });
   req.session.passkeyAuthentication = { address, ...rp, challenge: options.challenge, expires: Date.now() + 5 * 60 * 1000 };
   res.json(options);
-}));
+}, passkeyChallengeLimiter));
 app.post('/mail/passkeys/auth/verify', checkJsonCsrf, authLimit('passkey-auth', req => req.session.passkeyAuthentication?.address, true, async (req, res) => {
-  const pending = req.session.passkeyAuthentication;
-  delete req.session.passkeyAuthentication;
-  if (!pending || pending.expires < Date.now()) return res.status(400).json({ error: 'Passkey sign-in expired. Try again.' });
-  const rp = relyingParty(req);
-  if (!rp || rp.rpID !== pending.rpID) return res.status(400).json({ error: 'Finish signing in on the same mail address.' });
+  const address = req.session.passkeyAuthentication?.address;
+  if (!address) return res.status(400).json({ error: 'Passkey sign-in expired. Try again.' });
   try {
-    const record = await loadPasskeyRecord(pending.address);
-    const key = record.credentials.find(item => item.id === req.body.response?.id && item.rpID === pending.rpID);
-    if (!key || !record.secret) throw new Error('Passkey unavailable');
-    const result = await verifyAuthenticationResponse({ response: req.body.response, expectedChallenge: pending.challenge, expectedOrigin: pending.origin, expectedRPID: pending.rpID, credential: { id: key.id, publicKey: Buffer.from(key.publicKey, 'base64url'), counter: key.counter, transports: key.transports }, requireUserVerification: true });
-    if (!result.verified) throw new Error('Passkey not verified');
-    key.counter = result.authenticationInfo.newCounter;
-    await savePasskeyRecord(pending.address, record);
-    const password = await unprotectPassword(pending.address, record.secret);
-    try { await withImap({ address: pending.address, password }); }
-    catch { return res.status(401).json({ error: 'The mailbox password changed. Log in with your password to restore passkey access.' }); }
-    if (!sessionStore.canAddMailbox(pending.address, req.sessionId)) return res.status(429).json({ error: 'Too many active sessions for this mailbox. Sign out on another device and try again.' });
-    finishMailLogin(req, res, pending.address, password);
-    res.json({ ok: true });
+    await withPasskeyRecordLock(address, async () => {
+      const pending = req.session.passkeyAuthentication;
+      delete req.session.passkeyAuthentication;
+      if (!pending || pending.address !== address || pending.expires < Date.now()) return res.status(400).json({ error: 'Passkey sign-in expired. Try again.' });
+      const rp = relyingParty(req);
+      if (!rp || rp.rpID !== pending.rpID) return res.status(400).json({ error: 'Finish signing in on the same mail address.' });
+      const record = await loadPasskeyRecord(address);
+      const key = record.credentials.find(item => item.id === req.body.response?.id && item.rpID === pending.rpID);
+      if (!key || !record.secret) throw new Error('Passkey unavailable');
+      const result = await verifyAuthenticationResponse({ response: req.body.response, expectedChallenge: pending.challenge, expectedOrigin: pending.origin, expectedRPID: pending.rpID, credential: { id: key.id, publicKey: Buffer.from(key.publicKey, 'base64url'), counter: key.counter, transports: key.transports }, requireUserVerification: true });
+      if (!result.verified) throw new Error('Passkey not verified');
+      key.counter = result.authenticationInfo.newCounter;
+      await savePasskeyRecord(address, record);
+      const password = await unprotectPassword(address, record.secret);
+      try { await withImap({ address, password }); }
+      catch { return res.status(401).json({ error: 'The mailbox password changed. Log in with your password to restore passkey access.' }); }
+      if (!sessionStore.canAddMailbox(address, req.sessionId)) return res.status(429).json({ error: 'Too many active sessions for this mailbox. Sign out on another device and try again.' });
+      finishMailLogin(req, res, address, password);
+      res.json({ ok: true });
+    });
   } catch (error) { if (error instanceof ImapBusyError) return res.status(503).json({ error: error.message }); countFail(req); res.status(401).json({ error: 'Could not verify this passkey or security key.' }); }
 }));
 app.post('/mail/passkeys/remove', requireMailJson, checkJsonCsrf, async (req, res) => {
   const id = String(req.body.id || '');
   const address = req.session.mail.address;
-  const record = await loadPasskeyRecord(address);
-  const remaining = record.credentials.filter(key => key.id !== id);
-  if (remaining.length === record.credentials.length) return res.status(404).json({ error: 'Passkey not found.' });
-  if (remaining.length) { record.credentials = remaining; await savePasskeyRecord(address, record); }
-  else await removePasskeyRecord(address);
-  res.json({ ok: true });
+  await withPasskeyRecordLock(address, async () => {
+    const record = await loadPasskeyRecord(address);
+    const remaining = record.credentials.filter(key => key.id !== id);
+    if (remaining.length === record.credentials.length) return res.status(404).json({ error: 'Passkey not found.' });
+    if (remaining.length) { record.credentials = remaining; await savePasskeyRecord(address, record); }
+    else await removePasskeyRecord(address);
+    res.json({ ok: true });
+  });
 });
 app.post('/mail/switch', requireMail, checkCsrf, (req, res) => {
   const address = String(req.body.address || '').trim().toLowerCase();
@@ -394,13 +409,13 @@ async function folderData(mail, folder) {
         } finally { lock.release(); }
       }
       messages.sort((a, b) => new Date(b.internalDate || 0) - new Date(a.internalDate || 0));
-      return { folders, count, unread, messages: messages.slice(0, 75) };
+      return { folders, count, unread, messages: budgetEnvelopeRows(messages.slice(0, 75)) };
     }
     const lock = await client.getMailboxLock(folder, { readOnly: true });
     try {
       const count = client.mailbox.exists;
       const messages = count ? await client.fetchAll(`${Math.max(1, count - 74)}:*`, { uid: true, envelope: true, flags: true, internalDate: true }) : [];
-      return { folders, count, unread, messages: messages.reverse() };
+      return { folders, count, unread, messages: budgetEnvelopeRows(messages.reverse()) };
     } finally { lock.release(); }
   });
 }
@@ -956,5 +971,5 @@ app.use((error, req, res, next) => {
   if (error instanceof multer.MulterError) return sendPage(req, res, 'Attachment limit', '<p>Attach up to three files, each no larger than 4 MB, and try again.</p><p><a href="/mail/compose">Back to compose</a></p>', '', 400);
   sendPage(req, res, 'Mail error', '<p>Could not complete the request. Please try again.</p><p><a href="/">Home</a></p>', '', 500);
 });
-setInterval(() => { sessionStore.prune(); authLimiter.prune(); messageWork.prune(); }, 60000).unref();
+setInterval(() => { sessionStore.prune(); authLimiter.prune(); passkeyChallengeLimiter.prune(); messageWork.prune(); }, 60000).unref();
 app.listen(config.port, config.bind, () => console.log('Webmail listening on ' + config.bind + ':' + config.port));

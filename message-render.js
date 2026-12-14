@@ -18,6 +18,7 @@ const styleProperties = new Set([
 ]);
 
 const darkPane = [34, 39, 46]; // #22272e
+export const MAX_INLINED_HTML_BYTES = 16 * 1024 * 1024;
 const namedColors = {
   black: '#000000', gray: '#808080', grey: '#808080', dimgray: '#696969', dimgrey: '#696969',
   darkgray: '#a9a9a9', darkgrey: '#a9a9a9', navy: '#000080', darkblue: '#00008b',
@@ -96,6 +97,8 @@ function cleanStylesheet(value, dark) {
 }
 
 function inlineCidImages(html, attachments) {
+  let outputBytes = Buffer.byteLength(html, 'utf8');
+  if (outputBytes > MAX_INLINED_HTML_BYTES) return '';
   const images = new Map();
   const encoded = new Map();
   let embeddedBytes = 0;
@@ -107,12 +110,19 @@ function inlineCidImages(html, attachments) {
     let id = bracketed || plain;
     try { id = decodeURIComponent(id); } catch { /* Keep the original CID. */ }
     id = id.toLowerCase();
-    if (encoded.has(id)) return encoded.get(id);
     const image = images.get(id);
-    if (!image || image.content.length > 8 * 1024 * 1024 || embeddedBytes + image.content.length > 16 * 1024 * 1024) return match;
-    embeddedBytes += image.content.length;
-    const source = `data:${image.contentType};base64,${image.content.toString('base64')}`;
-    encoded.set(id, source);
+    if (!image) return match;
+    let source = encoded.get(id);
+    const sourceBytes = source?.length || `data:${image.contentType};base64,`.length + 4 * Math.ceil(image.content.length / 3);
+    const nextBytes = outputBytes + sourceBytes - Buffer.byteLength(match, 'utf8');
+    if (nextBytes > MAX_INLINED_HTML_BYTES) return match;
+    if (!source) {
+      if (image.content.length > 8 * 1024 * 1024 || embeddedBytes + image.content.length > 16 * 1024 * 1024) return match;
+      embeddedBytes += image.content.length;
+      source = `data:${image.contentType};base64,${image.content.toString('base64')}`;
+      encoded.set(id, source);
+    }
+    outputBytes = nextBytes;
     return source;
   });
 }
