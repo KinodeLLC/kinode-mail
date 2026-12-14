@@ -1,7 +1,6 @@
 import express from 'express';
 import helmet from 'helmet';
 import { ImapFlow } from 'imapflow';
-import { simpleParser } from 'mailparser';
 import sanitizeHtml from 'sanitize-html';
 import nodemailer from 'nodemailer';
 import MailComposer from 'nodemailer/lib/mail-composer/index.js';
@@ -22,6 +21,7 @@ import { findSavedDraftUid } from './draft-uid.js';
 import { createSessionStore } from './session-store.js';
 import { createAuthLimiter } from './auth-limiter.js';
 import { matchesComposeMailbox, snapshotMailbox } from './compose-mailbox.js';
+import { MessageLimitError, createMessageWorkLimiter, fetchBoundedMessage, parseBoundedMessage } from './message-limits.js';
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -34,6 +34,7 @@ if (bundled && process.env.KINODE_MAIL_BUNDLED_HMAIL !== '1') throw new Error('B
 const sessionStore = createSessionStore({ origin: config.origin });
 const { sessions } = sessionStore;
 const authLimiter = createAuthLimiter();
+const messageWork = createMessageWorkLimiter();
 const addressRe = /^[a-z0-9][a-z0-9._+-]{0,63}@[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/;
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024, files: 3, fields: 20, fieldSize: 2 * 1024 * 1024, parts: 24 } }).array('attachments', 3);
 const mailboxSettingsDir = path.join(dataDir, 'mailbox-settings');
@@ -255,10 +256,7 @@ app.post('/mail/passkeys/auth/options', checkJsonCsrf, authLimit('passkey-auth',
   const rp = relyingParty(req);
   const address = String(req.body.address || '').trim().toLowerCase();
   if (!rp || !validAddress(address)) return res.status(400).json({ error: 'Enter a valid mailbox address.' });
-  const record = await loadPasskeyRecord(address);
-  const keys = record.credentials.filter(key => key.rpID === rp.rpID);
-  if (!keys.length || !record.secret) return res.status(400).json({ error: 'No passkey is ready for this mailbox on this mail address. Log in with your password first.' });
-  const options = await generateAuthenticationOptions({ rpID: rp.rpID, allowCredentials: keys.map(key => ({ id: key.id, transports: key.transports })), userVerification: 'required' });
+  const options = await generateAuthenticationOptions({ rpID: rp.rpID, allowCredentials: [], userVerification: 'required' });
   req.session.passkeyAuthentication = { address, ...rp, challenge: options.challenge, expires: Date.now() + 5 * 60 * 1000 };
   res.json(options);
 }));
@@ -624,21 +622,20 @@ app.post('/mail/settings/signature', requireMail, checkCsrf, async (req, res) =>
 });
 function addressText(list) { return (list || []).map(x => x.name ? `${x.name} <${x.address}>` : x.address).join(', '); }
 async function getParsed(mail, folder, uid) {
-  return withImap(mail, async client => {
+  return messageWork.run(mail.address, () => withImap(mail, async client => {
     const lock = await client.getMailboxLock(folder);
-    try { const message = await client.fetchOne(String(uid), { uid: true, source: true, flags: true }, { uid: true }); if (!message?.source) throw new Error('Message not found'); await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }); const parsed = await simpleParser(message.source); parsed._flags = new Set([...(message.flags || []), '\\Seen']); return parsed; }
+    try { const message = await fetchBoundedMessage(client, uid, { flags: true }); const parsed = await parseBoundedMessage(message.source); await client.messageFlagsAdd(String(uid), ['\\Seen'], { uid: true }); parsed._flags = new Set([...(message.flags || []), '\\Seen']); return parsed; }
     finally { lock.release(); }
-  });
+  }));
 }
-async function getRawSource(mail, folder, uid) {
-  return withImap(mail, async client => {
+async function getRawSource(mail, folder, uid, parse = false) {
+  return messageWork.run(mail.address, () => withImap(mail, async client => {
     const lock = await client.getMailboxLock(folder);
     try {
-      const message = await client.fetchOne(String(uid), { source: true }, { uid: true });
-      if (!message?.source) throw new Error('Message not found');
-      return message.source;
+      const message = await fetchBoundedMessage(client, uid);
+      return { source: message.source, parsed: parse ? await parseBoundedMessage(message.source) : null };
     } finally { lock.release(); }
-  });
+  }));
 }
 app.get('/mail/message', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
@@ -651,13 +648,12 @@ app.get('/mail/message', requireMail, async (req, res) => {
 app.get('/mail/original', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
   if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
-  const source = await getRawSource(req.session.mail, folder, uid);
+  const { source, parsed } = await getRawSource(req.session.mail, folder, uid, req.query.download !== '1');
   res.set('Cache-Control', 'no-store').set('X-Content-Type-Options', 'nosniff');
   if (req.query.download === '1') {
     res.set('Content-Disposition', `attachment; filename="message-${uid}.eml"`);
     return res.type('message/rfc822').send(source);
   }
-  const parsed = await simpleParser(source);
   const detailRows = [
     ['Message ID', parsed.messageId || ''], ['Date', parsed.date?.toLocaleString() || ''],
     ['From', addressText(parsed.from?.value)], ['To', addressText(parsed.to?.value)],
@@ -817,6 +813,7 @@ app.post('/mail/draft/autosave', requireMailJson, uploadAutosave, checkJsonCsrf,
     });
     res.json({ uid });
   } catch (error) {
+    if (error instanceof MessageLimitError) return res.status(error.status).json({ error: error.message });
     const validation = /^(Check recipient|Invalid source|Message not found|Attachments exceed)/.test(error?.message || '');
     if (!validation) console.error('Draft autosave failed:', error?.message || error);
     res.status(validation ? 400 : 500).json({ error: validation ? error.message : 'Could not save draft. Try again.' });
@@ -928,8 +925,9 @@ app.post('/mail/delete', requireMail, checkCsrf, async (req, res) => {
 app.use((error, req, res, next) => {
   console.error(error?.message || error);
   if (res.headersSent) return next(error);
+  if (error instanceof MessageLimitError) return sendPage(req, res, 'Message unavailable', `<p>${esc(error.message)}</p><p><a href="/mail">Back to mail</a></p>`, '', error.status);
   if (error instanceof multer.MulterError) return sendPage(req, res, 'Attachment limit', '<p>Attach up to three files, each no larger than 4 MB, and try again.</p><p><a href="/mail/compose">Back to compose</a></p>', '', 400);
   sendPage(req, res, 'Mail error', '<p>Could not complete the request. Please try again.</p><p><a href="/">Home</a></p>', '', 500);
 });
-setInterval(() => { sessionStore.prune(); authLimiter.prune(); }, 60000).unref();
+setInterval(() => { sessionStore.prune(); authLimiter.prune(); messageWork.prune(); }, 60000).unref();
 app.listen(config.port, config.bind, () => console.log('Webmail listening on ' + config.bind + ':' + config.port));
