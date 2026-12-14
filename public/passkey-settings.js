@@ -2,6 +2,21 @@ const passkeyList = document.querySelector('[data-passkey-list]');
 const passkeyFeedback = document.querySelector('[data-passkey-feedback]');
 const passkeyPassword = document.querySelector('#passkey-password');
 const passkeyCsrf = document.querySelector('input[name="csrf"]')?.value || '';
+const passkeyAddress = document.body.dataset.mailbox?.trim().toLowerCase();
+
+async function loadPasskeys() {
+  const response = await fetch('/mail/passkeys', { credentials: 'same-origin' });
+  if (!response.ok) throw new Error('Could not load saved keys.');
+  const { credentials } = await response.json();
+  if (passkeyAddress && Array.isArray(credentials)) {
+    const ids = [...new Set(credentials.filter(key => key.rpID === location.hostname && typeof key.id === 'string' && /^[A-Za-z0-9_-]{1,2048}$/.test(key.id)).map(key => key.id))].slice(0, 10);
+    try { localStorage.setItem(`kinode-mail:passkeys:${passkeyAddress}`, JSON.stringify(ids)); }
+    catch { /* Security key sign-in may need a password on this browser. */ }
+  }
+  return credentials;
+}
+
+if (!passkeyList && passkeyAddress) loadPasskeys().catch(() => {});
 
 if (passkeyList) {
   function feedback(message, isError = false) {
@@ -21,9 +36,7 @@ if (passkeyList) {
   }
 
   async function refreshKeys() {
-    const response = await fetch('/mail/passkeys', { credentials: 'same-origin' });
-    if (!response.ok) throw new Error('Could not load saved keys.');
-    const { credentials } = await response.json();
+    const credentials = await loadPasskeys();
     passkeyList.replaceChildren();
     if (!credentials.length) {
       const empty = document.createElement('p');
