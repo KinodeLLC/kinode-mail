@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkPosixParents, capturePosixTarget, verifyPosixTarget } from './installer-path.mjs';
 
 const source = path.dirname(fileURLToPath(import.meta.url));
 const arg = process.argv.slice(2);
@@ -75,16 +76,19 @@ async function install() {
   }
   const target = path.resolve(chosen);
   if (process.platform === 'win32') windowsAcl('check', target);
-  else await mkdir(path.dirname(target), { recursive: true });
+  else await checkPosixParents(target);
   try { await mkdir(target, { mode: 0o700 }); }
   catch (error) {
     if (error.code === 'EEXIST') throw new Error('Choose a directory that does not exist yet.');
     throw error;
   }
   if (process.platform === 'win32') windowsAcl('protect', target);
+  const posixTarget = process.platform === 'win32' ? null : await capturePosixTarget(target);
   const manifest = JSON.parse(await readFile(path.join(source, 'install-files.json'), 'utf8'));
   for (const file of manifest) {
+    if (posixTarget) await verifyPosixTarget(target, posixTarget);
     await mkdir(path.dirname(path.join(target, file)), { recursive: true });
+    if (posixTarget) await verifyPosixTarget(target, posixTarget);
     await cp(path.join(source, file), path.join(target, file), { force: false, errorOnExist: true });
   }
   // Run npm's CLI with this Node executable. Never search cwd or PATH for npm.cmd.
@@ -102,8 +106,10 @@ async function install() {
     }
   }
   if (!npmCli) throw new Error('Cannot find npm beside Node.js. Install Node.js with npm, then retry.');
+  if (posixTarget) await verifyPosixTarget(target, posixTarget);
   const result = spawnSync(process.execPath, [npmCli, 'ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: target, stdio: 'inherit', shell: false });
   if (result.error || result.status !== 0) throw new Error('Dependency installation failed. In the destination directory, retry npm ci --omit=dev --ignore-scripts.');
+  if (posixTarget) await verifyPosixTarget(target, posixTarget);
   console.log('Installed in ' + target + '\nOpen that directory, run npm run setup, then npm start.');
   console.log('If you need a mail server, see the local installers directory. Router ports and DNS records are listed in README.md and in Admin → Router and DNS.');
 }

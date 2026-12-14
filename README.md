@@ -20,7 +20,7 @@ cd kinode-mail
 node install.mjs
 ```
 
-The installer asks where to place the application. Choose a directory that does not exist yet under a parent directory other users cannot write. On Windows, the parent must already exist; the installer checks its permissions and grants access to the installing user, Administrators, and SYSTEM on the new directory. If a different account runs Kinode Mail, grant that account access to the application and use a separate private writable `MAIL_DATA_DIR`. To specify the destination directly, use `node install.mjs --dir "/path/to/kinode-mail"`. The installer copies the release files there and installs the locked npm dependencies. You can also run from the checkout with `npm ci --omit=dev --ignore-scripts`.
+The installer asks where to place the application. Choose a directory that does not exist yet under an existing parent directory other users cannot replace. It rejects unsafe or symlinked parents and checks that the new directory stays in place while installing. On Windows, it grants access to the installing user, Administrators, and SYSTEM on the new directory. If a different account runs Kinode Mail, grant that account access to the application and use a separate private writable `MAIL_DATA_DIR`. To specify the destination directly, use `node install.mjs --dir "/path/to/kinode-mail"`. The installer copies the release files there and installs the locked npm dependencies. You can also run from the checkout with `npm ci --omit=dev --ignore-scripts`.
 
 ## First run
 

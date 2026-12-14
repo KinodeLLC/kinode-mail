@@ -38,8 +38,59 @@ test('a mailbox success cannot clear guesses against another mailbox or admin', 
   limiter.release(admin);
   assert.deepEqual(limiter.enter('192.0.2.1', 'mail', 'victim@example.org'), { allowed: false, reason: 'limit' });
   const differentIp = limiter.enter('192.0.2.2', 'mail', 'victim@example.org');
-  assert.equal(differentIp.allowed, true);
-  limiter.release(differentIp);
+  assert.deepEqual(differentIp, { allowed: false, reason: 'busy' });
+});
+
+test('distributed failures throttle one mailbox briefly across IPs', () => {
+  let time = 0;
+  const limiter = createAuthLimiter({ maxSubjectFailures: 2, subjectRefillMs: 1000, now: () => time });
+  for (const ip of ['192.0.2.1', '192.0.2.2']) {
+    const token = limiter.enter(ip, 'mail', 'victim@example.org');
+    assert.equal(token.allowed, true);
+    limiter.fail(token);
+    limiter.release(token);
+  }
+  assert.deepEqual(limiter.enter('192.0.2.3', 'mail', 'victim@example.org'), { allowed: false, reason: 'busy' });
+  time = 1000;
+  const retry = limiter.enter('192.0.2.3', 'mail', 'victim@example.org');
+  assert.equal(retry.allowed, true);
+  limiter.fail(retry);
+  limiter.release(retry);
+  assert.deepEqual(limiter.enter('192.0.2.4', 'mail', 'victim@example.org'), { allowed: false, reason: 'busy' });
+});
+
+test('requests without an authentication failure do not spend subject tokens', () => {
+  const limiter = createAuthLimiter({ maxSubjectFailures: 1 });
+  const options = limiter.enter('192.0.2.1', 'passkey-auth', 'victim@example.org');
+  assert.equal(options.allowed, true);
+  limiter.release(options);
+  const verify = limiter.enter('192.0.2.2', 'passkey-auth', 'victim@example.org');
+  assert.equal(verify.allowed, true);
+  limiter.release(verify);
+});
+
+test('success resets only its own realm and principal throttle', () => {
+  let time = 0;
+  const limiter = createAuthLimiter({ maxSubjectFailures: 2, subjectRefillMs: 1000, now: () => time });
+  for (const subject of [['mail', 'victim@example.org'], ['mail', 'other@example.org'], ['admin', 'victim@example.org']]) {
+    if (subject[0] !== 'mail' || subject[1] !== 'victim@example.org') time = 900;
+    for (const ip of ['192.0.2.1', '192.0.2.2']) {
+      const token = limiter.enter(ip, ...subject);
+      assert.equal(token.allowed, true);
+      limiter.fail(token);
+      limiter.release(token);
+    }
+  }
+  time = 1000;
+  const valid = limiter.enter('192.0.2.3', 'mail', 'victim@example.org');
+  assert.equal(valid.allowed, true);
+  limiter.succeed(valid);
+  limiter.release(valid);
+  const next = limiter.enter('192.0.2.4', 'mail', 'victim@example.org');
+  assert.equal(next.allowed, true);
+  limiter.release(next);
+  assert.deepEqual(limiter.enter('192.0.2.4', 'mail', 'other@example.org'), { allowed: false, reason: 'busy' });
+  assert.deepEqual(limiter.enter('192.0.2.4', 'admin', 'victim@example.org'), { allowed: false, reason: 'busy' });
 });
 
 test('global IP attempt ceiling survives successes and principal changes', () => {
