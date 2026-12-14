@@ -17,7 +17,7 @@ const appearanceKeys = ['name', 'theme', 'accentMode', 'accent', 'loginDesign', 
 const connectionKeys = ['bind', 'port', 'origin', 'imapHost', 'imapPort', 'imapMode', 'smtpHost', 'smtpPort', 'smtpMode'];
 
 export function installAdmin(app, api) {
-  const { config, esc, csrfInput, checkCsrf, authLimit, countFail, clearFail, requireAdmin, sendPage, rotateSession, reclassifySession } = api;
+  const { config, esc, csrfInput, checkCsrf, authLimit, countFail, clearFail, requireAdmin, sendPage, rotateSession, reclassifySession, markTrustedBrowser } = api;
   const bundled = config.mode === 'bundled-hmail';
   if (!bundled) installMailServers(app, { requireAdmin, sendPage });
   app.use('/previews', express.static(publicPath('previews'), { index: false }));
@@ -41,8 +41,9 @@ export function installAdmin(app, api) {
     req.session.admin = true;
     if (bundled) req.session.adminPassword = String(req.body.password);
     rotateSession(req, res);
+    markTrustedBrowser(req, res, 'admin', bundled ? 'administrator' : req.body.username);
     res.redirect('/admin');
-  }));
+  }, undefined, true));
   app.post('/admin/logout', checkCsrf, (req, res) => { delete req.session.admin; delete req.session.adminPassword; reclassifySession(req.sessionId); res.redirect('/mail/login'); });
   app.get('/source', (req, res) => res.redirect(config.sourceUrl));
   app.get('/site-logo', (req, res) => {

@@ -93,6 +93,87 @@ test('success resets only its own realm and principal throttle', () => {
   assert.deepEqual(limiter.enter('192.0.2.4', 'admin', 'victim@example.org'), { allowed: false, reason: 'busy' });
 });
 
+test('known browser can verify while distributed guesses remain throttled', () => {
+  const limiter = createAuthLimiter({ maxSubjectFailures: 2, maxTrustedFailures: 2,
+    maxSubjectInFlight: 1, maxTotalInFlight: 1, maxTrustedTotalInFlight: 1 });
+  for (const ip of ['192.0.2.1', '192.0.2.2']) {
+    const guess = limiter.enter(ip, 'mail', 'victim@example.org');
+    assert.equal(guess.allowed, true);
+    limiter.fail(guess);
+    limiter.release(guess);
+  }
+  const unknown = () => limiter.enter('192.0.2.3', 'mail', 'victim@example.org');
+  assert.deepEqual(unknown(), { allowed: false, reason: 'busy' });
+  const trusted = limiter.enter('192.0.2.4', 'mail', 'victim@example.org', { trustedKey: 'known-browser' });
+  assert.equal(trusted.allowed, true);
+  limiter.succeed(trusted);
+  limiter.release(trusted);
+  assert.deepEqual(unknown(), { allowed: false, reason: 'busy' });
+});
+
+test('trusted recovery has its own small failure budget and reserved in-flight slot', () => {
+  const limiter = createAuthLimiter({ maxSubjectFailures: 1, maxTrustedFailures: 2,
+    maxSubjectInFlight: 1, maxTotalInFlight: 1, maxTrustedTotalInFlight: 1 });
+  const unknown = limiter.enter('192.0.2.1', 'admin', 'administrator');
+  assert.equal(unknown.allowed, true);
+  const known = limiter.enter('192.0.2.2', 'admin', 'administrator', { trustedKey: 'known-browser' });
+  assert.equal(known.allowed, true);
+  assert.deepEqual(limiter.enter('192.0.2.3', 'admin', 'administrator', { trustedKey: 'other-browser' }), { allowed: false, reason: 'busy' });
+  limiter.fail(unknown);
+  limiter.release(unknown);
+  limiter.fail(known);
+  limiter.release(known);
+  const second = limiter.enter('192.0.2.2', 'admin', 'administrator', { trustedKey: 'known-browser' });
+  assert.equal(second.allowed, true);
+  limiter.fail(second);
+  limiter.release(second);
+  assert.deepEqual(limiter.enter('192.0.2.2', 'admin', 'administrator', { trustedKey: 'known-browser' }), { allowed: false, reason: 'busy' });
+});
+
+test('ordinary success reopens an exhausted trusted lane without freeing unknown guesses', () => {
+  const limiter = createAuthLimiter({ maxSubjectFailures: 2, maxTrustedFailures: 3 });
+  const known = () => limiter.enter('192.0.2.10', 'mail', 'victim@example.org', { trustedKey: 'known-browser' });
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const wrong = known();
+    assert.equal(wrong.allowed, true);
+    assert.equal(wrong.usedTrusted, true);
+    limiter.fail(wrong);
+    limiter.release(wrong);
+  }
+  const correct = known();
+  assert.equal(correct.allowed, true);
+  assert.equal(correct.usedTrusted, false);
+  limiter.succeed(correct);
+  limiter.release(correct);
+  for (const ip of ['192.0.2.11', '192.0.2.12']) {
+    const guess = limiter.enter(ip, 'mail', 'victim@example.org');
+    assert.equal(guess.allowed, true);
+    limiter.fail(guess);
+    limiter.release(guess);
+  }
+  assert.deepEqual(limiter.enter('192.0.2.13', 'mail', 'victim@example.org'), { allowed: false, reason: 'busy' });
+  const returning = known();
+  assert.equal(returning.allowed, true);
+  assert.equal(returning.usedTrusted, true);
+  limiter.release(returning);
+});
+
+test('trusted passkey verify remains available when unknown responses exhaust its subject', () => {
+  const limiter = createAuthLimiter({ maxSubjectFailures: 2 });
+  for (const ip of ['192.0.2.1', '192.0.2.2']) {
+    const invalid = limiter.enter(ip, 'passkey-auth', 'victim@example.org');
+    assert.equal(invalid.allowed, true);
+    limiter.fail(invalid);
+    limiter.release(invalid);
+  }
+  assert.deepEqual(limiter.enter('192.0.2.3', 'passkey-auth', 'victim@example.org'), { allowed: false, reason: 'busy' });
+  const known = limiter.enter('192.0.2.4', 'passkey-auth', 'victim@example.org', { trustedKey: 'known-browser' });
+  assert.equal(known.allowed, true);
+  limiter.succeed(known);
+  limiter.release(known);
+  assert.deepEqual(limiter.enter('192.0.2.5', 'passkey-auth', 'victim@example.org'), { allowed: false, reason: 'busy' });
+});
+
 test('global IP attempt ceiling survives successes and principal changes', () => {
   let time = 0;
   const limiter = createAuthLimiter({ maxIpAttempts: 3, windowMs: 1000, now: () => time });
