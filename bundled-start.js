@@ -92,7 +92,14 @@ if (await exists()) {
       if ((domain && !domainRe.test(domain)) || ((address || mailboxPassword) && (!domain || !addressRe.test(address) || !address.endsWith('@' + domain) || mailboxPassword.length < 12 || mailboxPassword.length > 512)) || !adminPassword || adminPassword.length > 1024) throw new Error('Check the domain, mailbox address, and passwords.');
       const origin = req.body.origin === `http://localhost:${setupPort}` && String(req.body.port) !== String(setupPort) ? `http://localhost:${req.body.port}` : req.body.origin;
       const input = settings({ ...defaults, mode: 'bundled-hmail', bind: '127.0.0.1', port: req.body.port, origin, imapHost: req.body.imapHost, imapPort: req.body.imapPort, imapMode: req.body.imapMode, smtpHost: req.body.smtpHost, smtpPort: req.body.smtpPort, smtpMode: req.body.smtpMode });
-      await hmail('ping', adminPassword);
+      try { await hmail('ping', adminPassword); }
+      catch (error) {
+        if (error.message === 'Invalid hMailServer Administrator password') {
+          const prior = failures.get(key);
+          failures.set(key, { count: prior && prior.until > Date.now() ? prior.count + 1 : 1, until: Date.now() + 15 * 60 * 1000 });
+        }
+        throw error;
+      }
       if (domain) await hmail('ensure-domain', adminPassword, { domain });
       if (address) await hmail('ensure-account', adminPassword, { domain, address, newPassword: mailboxPassword });
       await initializeBundled(input);
@@ -108,8 +115,6 @@ if (await exists()) {
       });
       res.type('html').send(`<!doctype html><html lang="en"><meta charset="utf-8"><title>Kinode Mail is ready</title><body style="font:18px system-ui;background:#111418;color:#fff;padding:8vw"><h1>Kinode Mail is ready</h1><p>Your webmail service is starting on port ${input.port}.</p><p><a style="color:#ff8800" href="${localBase}/admin/login">Open administration</a> or <a style="color:#ff8800" href="${localBase}/mail/login">sign in to a mailbox</a>.</p></body></html>`);
     } catch (error) {
-      const prior = failures.get(key);
-      failures.set(key, { count: prior && prior.until > Date.now() ? prior.count + 1 : 1, until: Date.now() + 15 * 60 * 1000 });
       const page = render(error.message || 'Setup failed. Try again.', 400, req.body);
       res.status(page.status).type('html').send(page.html);
     } finally { busy = false; }
