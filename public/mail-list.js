@@ -119,7 +119,7 @@ if (bulkForm) {
     } catch { /* A later poll retries temporary connection failures. */ }
     finally { busy = false; }
   }
-  if (list.hasAttribute('data-mail-folder')) {
+  if (list.hasAttribute('data-mail-folder') && !list.hasAttribute('data-search-results')) {
     setInterval(refreshList, 15000);
     document.addEventListener('visibilitychange', refreshList);
     window.addEventListener('focus', refreshList);

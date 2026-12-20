@@ -136,6 +136,25 @@
     });
   }
 
+  // ---- Search options ----
+  const search = document.querySelector('[data-mail-search]');
+  if (search) {
+    search.querySelector('.search-options').addEventListener('toggle', event => { if (event.target.open) search.elements.from.focus(); });
+    search.elements.within.addEventListener('change', () => {
+      const now = new Date();
+      if (!search.elements.date.value) search.elements.date.value = [now.getFullYear(), String(now.getMonth() + 1).padStart(2, '0'), String(now.getDate()).padStart(2, '0')].join('-');
+    });
+    search.addEventListener('submit', event => {
+      if (event.defaultPrevented) return;
+      // Leave empty boxes out of the address.
+      const unused = [...search.elements].filter(field => field.name && field.tagName !== 'BUTTON' && !field.value);
+      if (!search.elements.size.value) unused.push(search.elements.sizeop, search.elements.unit);
+      if (!search.elements.date.value) unused.push(search.elements.within);
+      for (const field of unused) field.disabled = true;
+      setTimeout(() => { for (const field of unused) field.disabled = false; });
+    });
+  }
+
   for (const button of document.querySelectorAll('[data-copy]')) {
     button.addEventListener('click', async () => {
       const source = button.parentElement.querySelector('[data-copy-source]');

@@ -103,7 +103,7 @@ Settings open as a page inside webmail at `/mail/settings?tab=<name>`.
 
 - **General**: messages per page (25, 50, or 75), default reply, external images, desktop notifications, the new mail sound, keyboard shortcuts, and the signature.
 - **Display**: contrast, text size, list density, reading pane layout, and message colors.
-- **Themes**: 11 background pictures, 14 color themes, or the person's own photo. The **Modern** layout shows one full-width list with categories and message previews, and adds a template editor for text size, spacing, colors, and what each row shows. **Classic** keeps the ribbon and reading pane.
+- **Themes**: 11 background pictures, 14 color themes, or the person's own photo. The **Modern** layout shows one full-width list with categories and message previews, and adds a template editor for text size, spacing, colors, and what each row shows. **Classic** keeps the ribbon and reading pane. Search in Modern covers whole folders and message text, with options for sender, size, date, folder, and attachments.
 - **AI Inbox**: a page of suggested to-dos and topics from up to 50 recent Inbox messages. It is off until a person picks a service.
 - **Links**: the person's own links, opened from the dots at the top right of the Modern layout.
 - **Mail apps**: the IMAP and SMTP settings for other mail apps.

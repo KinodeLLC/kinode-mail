@@ -32,6 +32,7 @@ import path from 'node:path';
 import { activeTheme, isTheme, mailboxReaderColors, mailboxThemeCss, normalizeAppearance, normalizeTemplate, templateData, templateStyle } from './mail-themes.js';
 import { CATEGORIES, CATEGORY_SCAN, messageDetails } from './message-snippet.js';
 import { API_PROVIDERS, AiError, DIGEST_MESSAGES, MAX_LINKS, PLAN_PROVIDERS, bridgeConnected, createBridgeToken, finishBridgeJob, listModels, makeDigest, nextBridgeJob, normalizeAi, normalizeDigest, normalizeLinks, readBridgeToken, validModel, visibleDigest } from './mail-ai.js';
+import { parseSearch, searchBack, searchForm, searchQuery, searchUids } from './mail-search.js';
 import { aiInboxPage, modernReader, modernTopIcons } from './modern-reader.js';
 import { glyph, menuButton, modernFolderGlyph, modernRail, modernRow, modernSection, modernSidebar, modernToolbar } from './modern-layout.js';
 import { SERVER_OPTION_TABS, renderSettingsPage, settingsTab } from './settings-page.js';
@@ -429,6 +430,26 @@ async function withDetails(client, mail, view, rows) {
   const details = await messageDetails(client, mail.address, rows.map(row => row.uid));
   return rows.map(row => ({ ...row, details: details.get(row.uid) }));
 }
+async function searchPage(client, mail, folders, folder, view, pageSize) {
+  const all = folder === 'All Mail', skip = view.search.everywhere ? ['drafts'] : ['drafts', 'junk', 'trash'];
+  const places = folders.filter(entry => all ? !skip.includes(entry.path.toLowerCase()) && !entry.flags?.has('\\Noselect') : entry.path.toLowerCase() === folder.toLowerCase());
+  const messages = [];
+  let count = 0, paging = { page: 1, pages: 1 };
+  for (const entry of places) {
+    const lock = await client.getMailboxLock(entry.path, { readOnly: true });
+    try {
+      if (!client.mailbox.exists) continue;
+      const uids = await searchUids(client, view.search, list => messageDetails(client, mail.address, list));
+      count += uids.length;
+      if (!all) paging = pageWindow(uids.length, pageSize, view.page);
+      const shown = all ? uids.slice(0, pageSize) : uids.slice(Math.max(0, paging.from - 1), paging.to);
+      if (shown.length) messages.push(...await withDetails(client, mail, view, await fetchBoundedEnvelopeRows(client, shown, { uid: true, sourceFolder: entry.path })));
+    } finally { lock.release(); }
+  }
+  messages.sort((a, b) => new Date(b.internalDate || 0) - new Date(a.internalDate || 0));
+  if (all) paging = { page: 1, pages: 1, from: count ? 1 : 0, to: Math.min(count, pageSize) };
+  return { count, messages: budgetEnvelopeRows(messages.slice(0, pageSize)), paging };
+}
 async function modernFolderPage(client, mail, folder, view, pageSize) {
   const newest = list => [...(list || [])].sort((a, b) => b - a);
   let ids = newest(await client.search({ all: true }, { uid: true })), unreadCount = 0;
@@ -459,6 +480,7 @@ async function folderData(mail, folder, view = {}) {
       try { unread[entry.path.toLowerCase()] = (await client.status(entry.path, { unseen: true })).unseen || 0; }
       catch { unread[entry.path.toLowerCase()] = 0; }
     }
+    if (view.search && folder !== 'Starred') return { folders, unread, search: view.search, ...await searchPage(client, mail, folders, folder, view, pageSize) };
     if (virtual) {
       const messages = [];
       let count = 0;
@@ -489,12 +511,13 @@ async function folderData(mail, folder, view = {}) {
     } finally { lock.release(); }
   }, ENVELOPE_IMAP_LIMITS);
 }
-function mailCategory(req, folder) { return folder.toLowerCase() === 'inbox' && CATEGORIES.some(([id]) => id === req.query.category) ? req.query.category : ''; }
+function mailSearch(req, settings) { return settings?.layout === 'modern' && ['/mail', '/mail/list-updates'].includes(req.path) ? parseSearch(req.query) : null; }
+function mailCategory(req, folder) { return !req.query.search && folder.toLowerCase() === 'inbox' && CATEGORIES.some(([id]) => id === req.query.category) ? req.query.category : ''; }
 async function mailboxView(req, folder, mail = req.session.mail) {
   const settings = await loadMailboxSettings(mail.address);
   const data = await folderData(mail, folder, {
     pageSize: settings.pageSize, page: Number(req.query.page), modern: settings.layout === 'modern',
-    unreadFirst: settings.template.order === 'unread', category: mailCategory(req, folder)
+    unreadFirst: settings.template.order === 'unread', category: mailCategory(req, folder), search: mailSearch(req, settings)
   });
   data.settings = settings;
   return data;
@@ -600,7 +623,7 @@ function accountSwitcher(req, currentUnread = 0, settings = null) {
 function modernSnapshot(req, folder, data, messages, query, selectedUid) {
   const paging = data.paging || { page: 1, pages: 1 };
   const category = mailCategory(req, folder);
-  const extra = `${query ? `&q=${url(query)}` : ''}${paging.page > 1 ? `&page=${paging.page}` : ''}${category ? `&category=${category}` : ''}`;
+  const extra = data.search ? `&back=${url(`folder=${url(data.search.everywhere ? 'Everywhere' : folder)}${searchQuery(data.search)}${paging.page > 1 ? `&page=${paging.page}` : ''}`)}` : `${query ? `&q=${url(query)}` : ''}${paging.page > 1 ? `&page=${paging.page}` : ''}${category ? `&category=${category}` : ''}`;
   const total = data.unreadCount || 0, from = paging.from || 1, number = value => value.toLocaleString('en-US');
   const split = !query && total > 0;
   const list = [];
@@ -629,11 +652,12 @@ function modernSnapshot(req, folder, data, messages, query, selectedUid) {
     }, { esc, star });
     list.push(`<div class="message-item${unread ? ' is-unread' : ''}"${next ? ` data-section="${next}"` : ''}><input class="message-select" type="checkbox" name="item" value="${item}" form="bulk-form" data-message-select aria-label="Select ${esc(subject)} from ${esc(name)}">${row}${actions}</div>`);
   });
-  const empty = query ? 'No recent messages match your search.' : category ? `Nothing here in your ${CATEGORY_SCAN} most recent messages.` : 'Nothing in this folder yet.';
+  const empty = data.search ? 'No messages matched your search.' : query ? 'No recent messages match your search.' : category ? `Nothing here in your ${CATEGORY_SCAN} most recent messages.` : 'Nothing in this folder yet.';
   const count = query ? `${messages.length} matching recent messages` : messages.length && paging.from ? `${number(paging.from)}–${number(paging.to)} of ${number(data.count)}` : `${number(data.count)} messages`;
   return { rows: list.join('') || `<div class="list-empty">${empty}</div>`, count, unread: data.unread };
 }
 function listSnapshot(req, folder, data, query, selectedUid) {
+  if (data.search) query = '';
   const messages = query ? data.messages.filter(m => `${m.envelope?.subject || ''} ${addressText(m.envelope?.from)}`.toLowerCase().includes(query.toLowerCase())) : data.messages;
   if (data.settings?.layout === 'modern') return modernSnapshot(req, folder, data, messages, query, selectedUid);
   const list = [];
@@ -673,8 +697,9 @@ function folderActionControls(req, trashPath) {
   </dialog>`;
 }
 function mailWorkspace(req, folder, data, selected = null, compose = null, settingsView = null, composeMail = req.session.mail) {
-  const query = String(req.query.q || '').slice(0, 100).trim();
+  let query = String(req.query.q || '').slice(0, 100).trim();
   const snapshot = listSnapshot(req, folder, data, query, selected?.uid);
+  if (data.search) query = '';
   const modern = data.settings?.layout === 'modern', category = mailCategory(req, folder);
   const standardFolders = ['INBOX', 'Sent', 'Drafts', 'Archive', 'Junk', 'Trash'];
   const trashPath = trashFolder(data.folders)?.path;
@@ -696,9 +721,9 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, setti
   const paging = data.paging || { page: 1, pages: 1 };
   const pageLink = (label, page, rel) => page >= 1 && page <= paging.pages ? `<a rel="${rel}" href="/mail?folder=${url(folder)}${page > 1 ? `&page=${page}` : ''}">${label}</a>` : `<span aria-disabled="true">${label}</span>`;
   const pager = paging.pages > 1 && !query ? `<nav class="list-pager" aria-label="Message pages">${pageLink('‹ Newer', paging.page - 1, 'prev')}<span>Page ${paging.page} of ${paging.pages}</span>${pageLink('Older ›', paging.page + 1, 'next')}</nav>` : '';
-  const pageHref = page => `/mail?folder=${url(folder)}${category ? `&category=${category}` : ''}${page > 1 ? `&page=${page}` : ''}`;
+  const pageHref = page => `/mail?folder=${url(data.search?.everywhere ? 'Everywhere' : folder)}${searchQuery(data.search)}${category ? `&category=${category}` : ''}${page > 1 ? `&page=${page}` : ''}`;
   const name = folder.toLowerCase();
-  const listHtml = modern ? `<section class="mail-list" data-mail-folder="${esc(folder)}" data-category="${category}" data-page="${paging.page}" data-selected-uid="${selected?.uid || ''}">${modernToolbar({ csrf: csrfInput(req), folder, esc, url, paging: { page: paging.page, pages: query ? 1 : paging.pages, label: snapshot.count }, junk: name === 'junk', trash: name === 'trash', pageHref })}<div class="list-scroll">${snapshot.rows}</div></section>` : `<section class="mail-list" data-mail-folder="${esc(folder)}" data-page="${paging.page}" data-selected-uid="${selected?.uid || ''}"><div class="list-heading"><div><h1>${esc(folderName(folder))}</h1><span data-message-count>${snapshot.count}</span></div><a class="icon-button" href="/mail?folder=${url(folder)}" title="Refresh">${icon('refresh')}</a></div>${bulkToolbar}<div class="list-scroll">${snapshot.rows}</div>${pager}</section>`;
+  const listHtml = modern ? `<section class="mail-list" data-mail-folder="${esc(folder)}" data-category="${category}"${data.search ? ' data-search-results' : ''} data-page="${paging.page}" data-selected-uid="${selected?.uid || ''}">${modernToolbar({ csrf: csrfInput(req), folder, esc, url, paging: { page: paging.page, pages: query ? 1 : paging.pages, label: snapshot.count }, junk: name === 'junk', trash: name === 'trash', pageHref })}<div class="list-scroll">${snapshot.rows}</div></section>` : `<section class="mail-list" data-mail-folder="${esc(folder)}" data-page="${paging.page}" data-selected-uid="${selected?.uid || ''}"><div class="list-heading"><div><h1>${esc(folderName(folder))}</h1><span data-message-count>${snapshot.count}</span></div><a class="icon-button" href="/mail?folder=${url(folder)}" title="Refresh">${icon('refresh')}</a></div>${bulkToolbar}<div class="list-scroll">${snapshot.rows}</div>${pager}</section>`;
   const sidebar = modern ? modernSidebar({ csrf: csrfInput(req), folderLink, folder, category, customLinks, aiActive: settingsView?.id === 'ai' }) : `<aside id="mail-folders" class="mail-sidebar"><a class="sidebar-compose" href="/mail/compose">${icon('compose', 19)}<span>Compose</span></a><nav class="folder-nav primary-folders">${primaryLinks}</nav><details class="sidebar-more" ${['archive', 'junk', 'trash'].includes(folder.toLowerCase()) ? 'open' : ''}><summary>${icon('menu', 17)}<span>More</span></summary><nav class="folder-nav">${moreLinks}</nav></details><div class="sidebar-labels-head"><strong>Labels</strong><details class="label-create"><summary title="Create label" aria-label="Create label">+</summary><form method="post" action="/mail/folders">${csrfInput(req)}<label>New label<input name="name" maxlength="40" required placeholder="Project name"></label><button type="submit">Create</button></form></details></div><nav class="folder-nav label-nav">${customLinks || '<p class="label-empty">No labels yet</p>'}</nav><div class="sidebar-bottom"><a href="/mail/settings">${icon('settings', 17)} Settings</a>${req.session.admin ? `<a href="/admin">${icon('settings', 17)} Administration</a>` : ''}<form method="post" action="/mail/logout">${csrfInput(req)}<button>${icon('arrow', 17)} Sign out</button></form></div></aside>`;
   let reader;
   if (compose) {
@@ -729,12 +754,13 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, setti
       const page = data.paging?.page || 1, pages = data.paging?.pages || 1;
       const step = row => row && `/mail/message?folder=${url(row.sourceFolder || folder)}&uid=${row.uid}${category ? `&category=${category}` : ''}${page > 1 ? `&page=${page}` : ''}`;
       const place = index < 0 ? '' : `${((data.paging?.from || 1) + index).toLocaleString('en-US')} of ${data.count.toLocaleString('en-US')}`;
+      const back = searchBack(req.query.back);
       const kind = CATEGORIES.find(([id]) => id === data.messages[index]?.details?.category);
       return modernReader({
         esc, url, csrf: csrfInput(req), folder, folderLabel: folderName(folder), uid: selected.uid, mail: m, flagged, content, messageUrl, serverFilters: bundled,
         attachments: attachments ? `<div class="attachments">${attachments}</div>` : '', category: name === 'inbox' && kind ? { id: kind[0], label: kind[1] } : null,
-        backHref: pageHref(page), destinations: data.folders.filter(f => f.path.toLowerCase() !== name).map(f => ({ path: f.path, label: folderName(f.path) })), me: req.session.mail.address.toLowerCase(),
-        position: place, newer: index > 0 ? step(data.messages[index - 1]) : index === 0 && page > 1 ? pageHref(page - 1) : '',
+        backHref: back || pageHref(page), destinations: data.folders.filter(f => f.path.toLowerCase() !== name).map(f => ({ path: f.path, label: folderName(f.path) })), me: req.session.mail.address.toLowerCase(),
+        position: back ? '' : place, newer: index > 0 ? step(data.messages[index - 1]) : index === 0 && page > 1 ? pageHref(page - 1) : '',
         older: index >= 0 && index < data.messages.length - 1 ? step(data.messages[index + 1]) : index >= 0 && page < pages ? pageHref(page + 1) : ''
       });
     };
@@ -746,9 +772,9 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, setti
   if (selected && req.path === '/mail/message' && !selected.mail._flags?.has('\\Seen')) reader = `<span hidden data-mark-read data-folder="${esc(folder)}" data-uid="${selected.uid}" data-mailbox="${esc(req.session.mail.address)}" data-csrf="${esc(req.session.csrf)}"></span>` + reader;
   const notice = req.query.message && !settingsView ? `<div class="mail-notice">${esc(String(req.query.message).slice(0, 180))}</div>` : '';
   const toolbar = modern ? '' : ribbonChrome(req, folder, data, selected);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(settingsView ? settingsView.title || 'Settings' : compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261219-themes1"><link rel="stylesheet" href="/preferences.css?v=20261219-themes1"><link rel="stylesheet" href="/settings.css?v=20261219-inline1"><link rel="stylesheet" href="/ribbon.css?v=20261219-themes1"><link rel="stylesheet" href="/accounts.css?v=20261219-themes1"><link rel="stylesheet" href="/mail-list.css?v=20261219-themes1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/message-view.css?v=20261219-themes1"><link rel="stylesheet" href="/brand.css"><link id="mailbox-theme" rel="stylesheet" href="/mailbox-theme.css?v=${esc([data.settings.theme, data.settings.layout, data.settings.photo, data.settings.template.accent.slice(1)].join('-'))}">${modern || settingsView ? '<link rel="stylesheet" href="/modern.css?v=20261219-themes1">' : ''}</head><body class="work-body${selected || compose ? ' has-reader' : ''}${settingsView ? ' settings-open' : ''}${compose ? ' is-composing' : ''}" data-layout="${data.settings.layout}" data-theme-kind="${activeTheme(data.settings)?.kind || 'default'}"${modern ? ` style='${templateStyle(data.settings.template)}'${templateData(data.settings.template)}` : ''} data-mailbox="${esc(req.session.mail.address)}" data-site-name="${esc(config.name)}"><div class="mail-app"><header class="mail-topbar">${modern ? menuButton : ''}<a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req, data.unread.inbox || 0, data.settings)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${settingsView?.page ? settingsView.page : settingsView ? renderSettingsPage({ ...settingsView, filterFrom: req.query.from, aiState: { connected: bridgeConnected(ownerId(req.session.mail.address)), models: aiModels.get(req.session.mail.address.toLowerCase()) }, serverOptions: bundled, endpoints: mailAppEndpoints(), siteName: config.name, mailbox: req.session.mail.address, csrf: csrfInput(req), settings: data.settings, folders: data.folders.map(entry => entry.path), folderName, message: req.query.message }) : `${listHtml}<section class="reader-pane">${reader}</section>`}${modern ? modernRail() : ''}</div></div>${folderActionControls(req, trashPath)}<script src="/preferences.js?v=20261219-settings1" defer></script><script src="/settings.js?v=20261219-settings1" defer></script><script src="/theme-picker.js?v=20261219-inline1" defer></script><script src="/ribbon.js?v=20261212-messageview1" defer></script><script src="/accounts.js?v=20261212-accountunread1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261219-themes1" defer></script><script src="/mail-alerts.js?v=20261219-settings1" defer></script><script src="/shortcuts.js?v=20261219-settings1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}<script src="/offline.js?v=20261219-themes1" defer></script></body></html>`;
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(settingsView ? settingsView.title || 'Settings' : compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261219-themes1"><link rel="stylesheet" href="/preferences.css?v=20261219-themes1"><link rel="stylesheet" href="/settings.css?v=20261219-inline1"><link rel="stylesheet" href="/ribbon.css?v=20261219-themes1"><link rel="stylesheet" href="/accounts.css?v=20261219-themes1"><link rel="stylesheet" href="/mail-list.css?v=20261219-themes1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/message-view.css?v=20261219-themes1"><link rel="stylesheet" href="/brand.css"><link id="mailbox-theme" rel="stylesheet" href="/mailbox-theme.css?v=${esc([data.settings.theme, data.settings.layout, data.settings.photo, data.settings.template.accent.slice(1)].join('-'))}">${modern || settingsView ? '<link rel="stylesheet" href="/modern.css?v=20261219-search1">' : ''}</head><body class="work-body${selected || compose ? ' has-reader' : ''}${settingsView ? ' settings-open' : ''}${compose ? ' is-composing' : ''}" data-layout="${data.settings.layout}" data-theme-kind="${activeTheme(data.settings)?.kind || 'default'}"${modern ? ` style='${templateStyle(data.settings.template)}'${templateData(data.settings.template)}` : ''} data-mailbox="${esc(req.session.mail.address)}" data-site-name="${esc(config.name)}"><div class="mail-app"><header class="mail-topbar">${modern ? menuButton : ''}<a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a>${modern ? searchForm({ esc, search: data.search, folder, folders: data.folders.map(entry => entry.path), folderName, serverFilters: bundled }) : `<form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>`}${accountSwitcher(req, data.unread.inbox || 0, data.settings)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${settingsView?.page ? settingsView.page : settingsView ? renderSettingsPage({ ...settingsView, filterFill: req.query, aiState: { connected: bridgeConnected(ownerId(req.session.mail.address)), models: aiModels.get(req.session.mail.address.toLowerCase()) }, serverOptions: bundled, endpoints: mailAppEndpoints(), siteName: config.name, mailbox: req.session.mail.address, csrf: csrfInput(req), settings: data.settings, folders: data.folders.map(entry => entry.path), folderName, message: req.query.message }) : `${listHtml}<section class="reader-pane">${reader}</section>`}${modern ? modernRail() : ''}</div></div>${folderActionControls(req, trashPath)}<script src="/preferences.js?v=20261219-settings1" defer></script><script src="/settings.js?v=20261219-settings1" defer></script><script src="/theme-picker.js?v=20261219-search1" defer></script><script src="/ribbon.js?v=20261212-messageview1" defer></script><script src="/accounts.js?v=20261212-accountunread1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261219-search1" defer></script><script src="/mail-alerts.js?v=20261219-settings1" defer></script><script src="/shortcuts.js?v=20261219-settings1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}<script src="/offline.js?v=20261219-themes1" defer></script></body></html>`;
 }
-app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX'); const data = await mailboxView(req, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
+app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX').replace(/^Everywhere$/, 'All Mail'); const data = await mailboxView(req, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
 app.get('/mail/inbox-status', requireMailJson, async (req, res) => {
   const mail = req.session.mail;
   if (req.get('X-Kinode-Mailbox') !== encodeURIComponent(mail.address)) return res.sendStatus(409);

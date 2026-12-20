@@ -16,7 +16,7 @@ function offlineKey(input, saving) {
   const query = url.searchParams, kept = new URLSearchParams();
   const path = url.pathname;
   if (path === '/mail') {
-    if (query.get('q') || query.get('category') || (saving && query.get('message'))) return null;
+    if (query.get('q') || query.get('category') || query.get('search') || (saving && query.get('message'))) return null;
     kept.set('folder', query.get('folder') || 'INBOX');
     if (Number(query.get('page')) > 1) kept.set('page', String(Number(query.get('page'))));
   } else if (path === '/mail/message' || path === '/mail/render' || path === '/mail/attachment') {

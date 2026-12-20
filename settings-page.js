@@ -134,8 +134,9 @@ function autoreplyTab({ csrf, options, optionsError }) {
     <div class="form-actions"><button class="primary-action" type="submit">Save automatic reply</button></div></form>`, { scope: 'Applied by the mail server' });
 }
 
-function filtersTab({ csrf, options, optionsError, folders, folderName, filterFrom }) {
+function filtersTab({ csrf, options, optionsError, folders, folderName, filterFill = {} }) {
   if (!options) return card('Filters', 'Sort mail as it arrives.', unavailable(optionsError));
+  const fill = name => ` value="${esc(String(filterFill[name] || '').slice(0, 200))}"`;
   const existing = options.filters.map(rule => {
     const text = describeFilter(rule, folderName);
     return `<li class="rule-row${rule.active ? '' : ' is-off'}"><div><strong>${esc(text.when)}</strong><span>${esc(text.then)}${rule.active ? '' : ' · turned off on the server'}${text.managed ? '' : ' · created outside webmail'}</span></div><form method="post" action="/mail/settings/filters/delete">${csrf}<input type="hidden" name="id" value="${rule.id}"><button class="quiet-button" type="submit">Delete</button></form></li>`;
@@ -145,7 +146,7 @@ function filtersTab({ csrf, options, optionsError, folders, folderName, filterFr
   const full = options.filters.length + options.blocked.length >= MAX_FILTERS;
   const create = full ? `<p class="form-note">This mailbox has the maximum of ${MAX_FILTERS} filters and blocked senders. Delete one to add another.</p>` : `<form class="rule-form" method="post" action="/mail/settings/filters">${csrf}
     <h3>Create a filter</h3><p class="form-note">A message must match every box you fill in.</p>
-    <div class="field-grid">${field('From', `<input type="text" name="from" maxlength="200" autocomplete="off" placeholder="newsletter@example.com" value="${esc(String(filterFrom || '').slice(0, 200))}">`)}${field('To', '<input type="text" name="to" maxlength="200" autocomplete="off">')}${field('Subject contains', '<input type="text" name="subject" maxlength="200" autocomplete="off">')}${field('Body contains', '<input type="text" name="body" maxlength="200" autocomplete="off">')}</div>
+    <div class="field-grid">${field('From', `<input type="text" name="from" maxlength="200" autocomplete="off" placeholder="newsletter@example.com" ${fill('from')}>`)}${field('To', `<input type="text" name="to" maxlength="200" autocomplete="off"${fill('to')}>`)}${field('Subject contains', `<input type="text" name="subject" maxlength="200" autocomplete="off"${fill('subject')}>`)}${field('Body contains', `<input type="text" name="body" maxlength="200" autocomplete="off"${fill('has')}>`)}</div>
     <fieldset class="choice-group rule-actions"><legend>When a message matches</legend>
       <label class="choice"><input type="radio" name="action" value="move" checked><span><strong>Move it to</strong></span><select name="folder" aria-label="Folder">${targets}</select></label>
       <label class="choice"><input type="radio" name="action" value="forward"><span><strong>Forward it to</strong></span><input type="email" name="forwardTo" maxlength="254" autocomplete="off" placeholder="name@example.com" aria-label="Forward to"></label>
