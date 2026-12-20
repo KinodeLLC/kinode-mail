@@ -29,12 +29,14 @@
   for (const form of document.querySelectorAll('[data-submit-on-change]')) form.addEventListener('change', () => form.requestSubmit());
 
   // ---- Theme picker ----
-  const dialog = document.querySelector('[data-theme-dialog]');
-  if (dialog && css) {
-    const form = dialog.querySelector('[data-theme-form]'), file = dialog.querySelector('[data-theme-file]'), message = dialog.querySelector('[data-theme-message]');
-    const tile = dialog.querySelector('[data-own-tile]'), ownPreview = dialog.querySelector('[data-own-preview]'), saved = { href: css.href, kind: body.dataset.themeKind };
+  const form = document.querySelector('[data-theme-form]');
+  if (form && css) {
+    const file = form.querySelector('[data-theme-file]'), message = form.querySelector('[data-theme-message]'), cancel = form.querySelector('[data-theme-cancel]'), save = form.querySelector('[type="submit"]');
+    const tile = form.querySelector('[data-own-tile]'), ownPreview = form.querySelector('[data-own-preview]'), saved = { href: css.href, kind: body.dataset.themeKind };
     const first = form.elements.theme.value;
     let photo = null, photoUrl = '';
+    const changed = value => { cancel.disabled = save.disabled = !value; };
+    changed(false);
     const own = document.createElement('style');
     document.head.append(own);
     const show = id => {
@@ -42,13 +44,17 @@
       css.href = '/mailbox-theme.css?theme=' + encodeURIComponent(id);
       body.dataset.themeKind = kind;
       own.textContent = id === 'my-photo' && photoUrl ? `:root{--theme-photo:url("${photoUrl}")!important}` : '';
+      changed(id !== first || (id === 'my-photo' && photo));
     };
-    const revert = () => { css.href = saved.href; body.dataset.themeKind = saved.kind; own.textContent = ''; form.elements.theme.value = first; };
-    document.querySelector('[data-theme-open]').addEventListener('click', () => { message.textContent = ''; dialog.showModal(); form.querySelector('input[name="theme"]:checked')?.closest('label').scrollIntoView({ block: 'center' }); });
-    dialog.querySelector('[data-theme-cancel]').addEventListener('click', () => dialog.close());
-    dialog.addEventListener('close', () => { if (dialog.returnValue !== 'saving') revert(); });
+    cancel.addEventListener('click', () => {
+      css.href = saved.href;
+      body.dataset.themeKind = saved.kind;
+      own.textContent = message.textContent = '';
+      for (const input of form.elements.theme) input.checked = input.value === first;
+      changed(false);
+    });
     form.addEventListener('change', event => { if (event.target.name === 'theme') show(event.target.value); });
-    dialog.querySelector('[data-theme-photo]').addEventListener('click', () => file.click());
+    form.querySelector('[data-theme-photo]').addEventListener('click', () => file.click());
     file.addEventListener('change', async () => {
       const chosen = file.files[0];
       if (!chosen) return;
@@ -71,14 +77,13 @@
         ownPreview.style.backgroundImage = `url("${photoUrl}")`;
         tile.hidden = false;
         tile.querySelector('input').checked = true;
-        tile.scrollIntoView({ block: 'center' });
+        tile.scrollIntoView({ block: 'nearest' });
         show('my-photo');
         message.textContent = '';
       } catch { message.textContent = 'That photo could not be opened. Try a JPG or PNG.'; }
       file.value = '';
     });
     form.addEventListener('submit', async event => {
-      dialog.returnValue = 'saving';
       if (!photo || form.elements.theme.value !== 'my-photo') return;
       event.preventDefault();
       message.textContent = 'Saving…';
@@ -87,7 +92,7 @@
       try {
         const response = await fetch(form.getAttribute('action'), { method: 'POST', body: data });
         location.assign(response.redirected ? response.url : '/mail/settings?tab=themes');
-      } catch { dialog.returnValue = ''; message.textContent = 'Could not save. Check your connection and try again.'; }
+      } catch { message.textContent = 'Could not save. Check your connection and try again.'; }
     });
   }
 
