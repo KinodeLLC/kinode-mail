@@ -72,7 +72,8 @@ if (bulkForm) {
   const params = new URLSearchParams({
     folder: list.dataset.mailFolder,
     q: new URL(location.href).searchParams.get('q') || '',
-    uid: list.dataset.selectedUid
+    uid: list.dataset.selectedUid,
+    page: list.dataset.page || '1'
   });
   let busy = false, stopped = false, lastRows;
   async function refreshList() {

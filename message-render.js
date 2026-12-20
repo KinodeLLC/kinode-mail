@@ -73,6 +73,15 @@ function cleanDeclaration(declaration, dark) {
     declaration.value = `url("${image[2].replace(/^http:/i, 'https:')}")`;
     return true;
   }
+  if (prop === 'background' || prop === 'background-color') {
+    // Sender backgrounds are part of the original design. The dark-adapted
+    // view leaves them out so its lightened text stays readable.
+    if (dark) return false;
+    const colour = prop === 'background' ? value.replace(/url\(\s*(?:"[^"]*"|'[^']*'|[^)'"]*)\s*\)/gi, '').trim() : value;
+    if (!/^(?:[#a-z0-9.%-]+|rgba?\([\d\s,.%/]+\)|hsla?\([\d\s,.%/a-z]+\)|[\s/,])+$/i.test(colour)) return false;
+    declaration.value = colour;
+    return true;
+  }
   if (!styleProperties.has(prop) || !value || /url\s*\(|expression\s*\(|[\x00-\x1f]/i.test(value)) return false;
   if (prop === 'color') declaration.value = visibleColor(value, dark);
   return true;
@@ -162,7 +171,12 @@ export function renderMessageHtml(message, { dark = true } = {}) {
     },
     allowedSchemesByTag: { img: ['https', 'data'] },
     transformTags: {
-      '*': (tag, attributes) => ({ tagName: tag, attribs: { ...attributes, ...(attributes.style ? { style: cleanBudgetedStyle(attributes.style) } : {}) } }),
+      '*': (tag, attributes) => {
+        const { bgcolor, ...rest } = attributes;
+        const fill = !dark && /^#?[0-9a-z]{3,20}$/i.test(bgcolor || '') ? `background-color:${/^(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(bgcolor) ? '#' : ''}${bgcolor}` : '';
+        const style = fill || attributes.style ? cleanBudgetedStyle(`${fill}${fill && attributes.style ? ';' : ''}${attributes.style || ''}`) : '';
+        return { tagName: tag, attribs: { ...rest, ...(fill || attributes.style ? { style } : {}) } };
+      },
       a: (tag, attributes) => ({ tagName: tag, attribs: { ...attributes, ...(attributes.style ? { style: cleanBudgetedStyle(attributes.style) } : {}), target: '_blank', rel: 'noopener noreferrer' } }),
       font: (tag, attributes) => ({ tagName: tag, attribs: { ...attributes, style: cleanBudgetedStyle(`${attributes.style || ''};${attributes.color ? `color:${attributes.color}` : ''}`) } }),
       img: (tag, attributes) => ({ tagName: tag, attribs: { ...attributes, ...(attributes.style ? { style: cleanBudgetedStyle(attributes.style) } : {}), src: imageSource(attributes.src) } })

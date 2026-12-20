@@ -97,13 +97,27 @@ Run webmail as a dedicated operating-system account under your service manager w
 
 State defaults to `data/` in the installed application directory. To store it elsewhere, set `MAIL_DATA_DIR` to an absolute path for both setup and the running process. Restrict filesystem permissions to the service account. Back up the complete data directory, including the generated encryption key. Stop the service before restoring it. Upgrades can be installed to a new directory and started with the existing `MAIL_DATA_DIR`.
 
+## Settings
+
+Settings open as a page inside webmail at `/mail/settings?tab=<name>`.
+
+- **General**: messages per page (25, 50, or 75), default reply, external images, desktop notifications, the new mail sound, keyboard shortcuts, and the signature.
+- **Display**: contrast, text size, list density, reading pane layout, and message colors.
+- **Mail apps**: the IMAP and SMTP settings for other mail apps.
+- **Offline**: keeps recent mail in the browser for reading and searching without a connection, and holds messages sent offline in an Outbox until the connection returns. Each person turns it on per browser.
+- **Passkeys**: adds and removes passkeys and hardware keys.
+
+With the bundled hMailServer, Settings also has forwarding, automatic replies, filters, blocked senders, and mailbox password changes. `mailbox-hmail.ps1` signs in to hMailServer as the mailbox itself and changes only that mailbox. Turning on forwarding and changing the password ask for the current mailbox password. Other mail servers do not show these options.
+
+Page size, default reply, image, and signature choices save with the mailbox in the data directory. Display, notification, shortcut, and offline choices save in the browser.
+
 ## Mail behavior
 
 Use the **⋯** menu beside a folder to mark its messages as read, move them to Trash, or empty Trash permanently. [Using folder actions](docs/folder-actions.md)
 
 - The active mailbox list checks for new mail every 15 seconds while visible and when the tab regains focus. It preserves the open message and selection.
 - The composer keeps long messages in a scrollable editor. Rich text, recipients, and attachment changes save to Drafts three seconds after the last edit. **Save draft** and **Send** are also available at any time.
-- Message backgrounds follow the reading pane. External HTTPS images stay blocked when you open a message. Use **Show images** for that message if you trust its sender; doing so contacts the image host and may reveal when and where you read it. Embedded images still display.
+- Messages show in their original colors on a white page. Choose **Match the theme** under **Settings → Display** to blend them with the reading pane. External HTTPS images stay blocked when you open a message unless you choose **Always show** in Settings. Use **Show images** for that message if you trust its sender; doing so contacts the image host and may reveal when and where you read it. Embedded images still display.
 - Incoming spam classification belongs to the delivery service. Enable that provider’s spam filtering and delivery to its Junk folder. Webmail recognizes IMAP SPECIAL-USE folders, including `\Junk`, and exposes a Junk action for manual filing. Standard folder names are used when a provider supplies no roles.
 - To register a passkey or hardware key, sign in with the mailbox password, open **Settings**, and register the device at the configured public origin. To use it again, enter the mailbox address and choose **Use a passkey or security key**. The server stores the credential’s public key and an encrypted mailbox password so it can open IMAP and SMTP connections. After changing the mailbox password, log in with the new password. Changing mail servers requires mailbox password sign-in again.
 

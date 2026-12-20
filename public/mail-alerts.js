@@ -49,7 +49,16 @@
     logo.src = originalIcon;
   }
 
+  function notify() {
+    if (window.kinodeView?.get('notifications') !== 'on' || !('Notification' in window) || Notification.permission !== 'granted') return;
+    try {
+      const notice = new Notification('New mail', { body: mailbox, icon: '/site-logo', tag: 'kinode-mail:' + mailbox });
+      notice.onclick = () => { window.focus(); notice.close(); };
+    } catch { /* Some browsers only allow notifications from a service worker. */ }
+  }
+
   function playSound() {
+    if (window.kinodeView?.get('sound') === 'off') return;
     const AudioContextClass = window.AudioContext || window.webkitAudioContext;
     if (!AudioContextClass) return;
     try {
@@ -88,7 +97,7 @@
       const status = await response.json();
       if (previous && status.uidValidity === previous.uidValidity && status.uidNext > previous.uidNext) {
         playSound();
-        if (document.hidden || !document.hasFocus()) highlight();
+        if (document.hidden || !document.hasFocus()) { highlight(); notify(); }
       }
       previous = status;
     } catch { /* The next check retries a temporary connection error. */ }

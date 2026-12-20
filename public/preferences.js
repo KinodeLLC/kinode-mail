@@ -1,6 +1,6 @@
 const mailbox = document.body.dataset.mailbox || '';
 const key = `kinode-mail-view:${mailbox}`;
-const defaults = { contrast: 'standard', density: 'comfortable', readingPane: 'right', folderPane: 'visible', ribbon: 'expanded', ribbonTab: 'home', lightPane: 'off', zoom: 'normal' };
+const defaults = { contrast: 'standard', density: 'comfortable', readingPane: 'right', folderPane: 'visible', ribbon: 'expanded', ribbonTab: 'home', lightPane: 'off', zoom: 'normal', messageColors: 'original', notifications: 'off', sound: 'on', shortcuts: 'off' };
 let preferences = { ...defaults };
 try {
   const saved = JSON.parse(localStorage.getItem(key) || '{}');
@@ -14,12 +14,15 @@ function applyPreferences() {
   document.body.dataset.folderPane = preferences.folderPane;
   document.body.dataset.ribbon = preferences.ribbon;
   document.body.dataset.lightPane = preferences.lightPane;
+  document.body.dataset.messageColors = preferences.messageColors;
   const messageFrame = document.querySelector('.html-message iframe');
   if (messageFrame) {
     const source = new URL(messageFrame.getAttribute('src'), location.href);
-    const light = preferences.lightPane === 'on';
-    if ((source.searchParams.get('theme') === 'light') !== light) {
-      if (light) source.searchParams.set('theme', 'light');
+    // Mail keeps the sender's own colours on a white page unless the
+    // dark-adapted view is chosen and the pane around it is dark too.
+    const dark = preferences.messageColors === 'dark' && preferences.lightPane !== 'on';
+    if ((source.searchParams.get('theme') === 'dark') !== dark) {
+      if (dark) source.searchParams.set('theme', 'dark');
       else source.searchParams.delete('theme');
       messageFrame.src = source.pathname + source.search;
     }
