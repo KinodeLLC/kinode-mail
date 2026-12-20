@@ -4,7 +4,7 @@
 const META = 'kinode-offline-meta';
 const STATIC = 'kinode-offline-static';
 const MAIL = 'kinode-offline-mail:';
-const STATIC_PATH = /^\/(?:[a-z-]+\.(?:css|js)|site-logo)$/;
+const STATIC_PATH = /^\/(?:[a-z-]+\.(?:css|js)|site-logo|themes\/[a-z-]+\.webp)$/;
 const MAX_SAVED_BYTES = 25 * 1024 * 1024;
 
 self.addEventListener('install', () => self.skipWaiting());
@@ -16,7 +16,7 @@ function offlineKey(input, saving) {
   const query = url.searchParams, kept = new URLSearchParams();
   const path = url.pathname;
   if (path === '/mail') {
-    if (query.get('q') || (saving && query.get('message'))) return null;
+    if (query.get('q') || query.get('category') || (saving && query.get('message'))) return null;
     kept.set('folder', query.get('folder') || 'INBOX');
     if (Number(query.get('page')) > 1) kept.set('page', String(Number(query.get('page'))));
   } else if (path === '/mail/message' || path === '/mail/render' || path === '/mail/attachment') {

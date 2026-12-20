@@ -29,6 +29,11 @@ import { budgetEnvelopeRows, ENVELOPE_IMAP_LIMITS, EnvelopeLimitError, fetchBoun
 import { networkInterfaces } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import { activeTheme, isTheme, mailboxReaderColors, mailboxThemeCss, normalizeAppearance, normalizeTemplate, templateData, templateStyle } from './mail-themes.js';
+import { CATEGORIES, CATEGORY_SCAN, messageDetails } from './message-snippet.js';
+import { API_PROVIDERS, AiError, DIGEST_MESSAGES, MAX_LINKS, PLAN_PROVIDERS, bridgeConnected, createBridgeToken, finishBridgeJob, listModels, makeDigest, nextBridgeJob, normalizeAi, normalizeDigest, normalizeLinks, readBridgeToken, validModel, visibleDigest } from './mail-ai.js';
+import { aiInboxPage, modernReader, modernTopIcons } from './modern-reader.js';
+import { glyph, menuButton, modernFolderGlyph, modernRail, modernRow, modernSection, modernSidebar, modernToolbar } from './modern-layout.js';
 import { SERVER_OPTION_TABS, renderSettingsPage, settingsTab } from './settings-page.js';
 import { OptionError, PAGE_SIZES, blockFilter, normalizeFilter, normalizeForward, normalizeOptions, normalizePreferences, normalizeVacation, pageWindow } from './mailbox-options.js';
 
@@ -72,13 +77,15 @@ app.use('/login.css', express.static(path.join(here, 'public', 'login.css'), { m
 app.use('/login-designs.css', express.static(path.join(here, 'public', 'login-designs.css'), { maxAge: 0 }));
 app.use('/login.js', express.static(path.join(here, 'public', 'login.js'), { maxAge: 0 }));
 app.use('/passkey-settings.js', express.static(path.join(here, 'public', 'passkey-settings.js'), { maxAge: 0 }));
-for (const file of ['settings.css', 'settings.js', 'shortcuts.js', 'offline.js', 'sw.js']) app.use('/' + file, express.static(path.join(here, 'public', file), { maxAge: 0 }));
+for (const file of ['settings.css', 'settings.js', 'shortcuts.js', 'offline.js', 'sw.js', 'modern.css', 'theme-picker.js', 'original.js']) app.use('/' + file, express.static(path.join(here, 'public', file), { maxAge: 0 }));
+app.use('/themes', express.static(path.join(here, 'public', 'themes'), { maxAge: '1d', index: false }));
 app.get('/webauthn-browser.js', (req, res) => res.sendFile(path.join(here, 'node_modules', '@simplewebauthn', 'browser', 'dist', 'bundle', 'index.umd.min.js')));
 function esc(value) { return String(value ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
 function url(value) { return encodeURIComponent(value); }
 function random() { return randomBytes(32).toString('base64url'); }
 function mailboxSettingsPath(address) { return path.join(mailboxSettingsDir, createHash('sha256').update(address.toLowerCase()).digest('hex') + '.json'); }
-async function loadMailboxSettings(address) { try { const data = JSON.parse(await readFile(mailboxSettingsPath(address), 'utf8')); return { signature: String(data.signature || '').slice(0, 2000), ...normalizePreferences(data) }; } catch { return { signature: '', ...normalizePreferences({}) }; } }
+function themePhotoPath(address) { return mailboxSettingsPath(address).replace(/\.json$/, '.jpg'); }
+async function loadMailboxSettings(address) { try { const data = JSON.parse(await readFile(mailboxSettingsPath(address), 'utf8')); return { signature: String(data.signature || '').slice(0, 2000), ...normalizePreferences(data), ...normalizeAppearance(data), ai: normalizeAi(data.ai), links: normalizeLinks(data.links) }; } catch { return { signature: '', ...normalizePreferences({}), ...normalizeAppearance(), ai: normalizeAi(), links: [] }; } }
 async function saveMailboxSettings(address, changes) { const settings = { ...await loadMailboxSettings(address), ...changes }; await mkdir(mailboxSettingsDir, { recursive: true }); await writeFile(mailboxSettingsPath(address), JSON.stringify(settings), { mode: 0o600 }); return settings; }
 function csrfInput(req) { return `<input type="hidden" name="csrf" value="${esc(req.session.csrf)}">`; }
 function layout(req, title, body, message = '') {
@@ -134,7 +141,7 @@ async function revokeMailboxSessions(address, deleted = false) {
     trustedBrowsers.revoke('mail', address);
     trustedBrowsers.revoke('passkey-auth', address);
   });
-  if (deleted) await unlink(mailboxSettingsPath(address)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  if (deleted) for (const file of [mailboxSettingsPath(address), themePhotoPath(address), aiDigestPath(address)]) await unlink(file).catch(error => { if (error.code !== 'ENOENT') throw error; });
 }
 
 function imap(mail, limits = {}) {
@@ -186,6 +193,27 @@ function loginPage(req, title, address = '', message = '', designId) {
 }
 function sendLoginPage(req, res, title, address = '', message = '', status = 200) { res.status(status).type('html').send(loginPage(req, title, address, message)); }
 
+// The helper on a person's own computer signs in with its own code, so these
+// come before browser sessions.
+async function helperOwner(req, res) {
+  const token = readBridgeToken(req.get('authorization'));
+  let stored = '';
+  if (token) try { stored = normalizeAi(JSON.parse(await readFile(path.join(mailboxSettingsDir, token.owner + '.json'), 'utf8')).ai).bridge; } catch { /* Treated as an unknown code. */ }
+  if (token?.matches(stored)) return token.owner;
+  res.status(401).json({ error: 'Unknown code' });
+  return null;
+}
+app.post('/mail-helper/next', async (req, res) => {
+  const owner = await helperOwner(req, res);
+  if (!owner) return;
+  const job = await nextBridgeJob(owner);
+  if (job) res.set('Cache-Control', 'no-store').json(job); else res.sendStatus(204);
+});
+app.post('/mail-helper/result', async (req, res) => {
+  const owner = await helperOwner(req, res);
+  if (owner) res.json({ ok: finishBridgeJob(owner, req.body || {}) });
+});
+app.get('/mail-helper.mjs', (req, res) => res.download(path.join(here, 'public', 'mail-helper.mjs')));
 app.get('/health', (req, res) => res.json({ ok: true }));
 app.get('/', (req, res) => res.redirect('/mail/login'));
 app.use((req, res, next) => {
@@ -393,6 +421,32 @@ async function ensureFolders(client) {
   }
   return client.list();
 }
+// Sorting needs every UID in the folder, so very large folders keep plain
+// newest-first pages.
+const MAX_SORTED_MESSAGES = 30000;
+async function withDetails(client, mail, view, rows) {
+  if (!view.modern || !rows.length) return rows;
+  const details = await messageDetails(client, mail.address, rows.map(row => row.uid));
+  return rows.map(row => ({ ...row, details: details.get(row.uid) }));
+}
+async function modernFolderPage(client, mail, folder, view, pageSize) {
+  const newest = list => [...(list || [])].sort((a, b) => b - a);
+  let ids = newest(await client.search({ all: true }, { uid: true })), unreadCount = 0;
+  if (view.category) {
+    const recent = ids.slice(0, CATEGORY_SCAN);
+    const details = await messageDetails(client, mail.address, recent);
+    ids = recent.filter(uid => details.get(uid)?.category === view.category);
+  } else if (view.unreadFirst && folder.toLowerCase() === 'inbox') {
+    const unseen = new Set((await client.search({ seen: false }, { uid: true })) || []);
+    unreadCount = ids.filter(uid => unseen.has(uid)).length;
+    ids = [...ids.filter(uid => unseen.has(uid)), ...ids.filter(uid => !unseen.has(uid))];
+  }
+  const paging = pageWindow(ids.length, pageSize, view.page);
+  const shown = ids.slice(Math.max(0, paging.from - 1), paging.to);
+  const rows = shown.length ? await withDetails(client, mail, view, await fetchBoundedEnvelopeRows(client, shown, { uid: true })) : [];
+  const byUid = new Map(rows.map(row => [row.uid, row]));
+  return { count: ids.length, unreadCount, messages: budgetEnvelopeRows(shown.map(uid => byUid.get(uid)).filter(Boolean)), paging };
+}
 async function folderData(mail, folder, view = {}) {
   const pageSize = PAGE_SIZES.includes(view.pageSize) ? view.pageSize : 75;
   const recentSequences = count => pageWindow(count, pageSize, 1).sequences;
@@ -414,11 +468,11 @@ async function folderData(mail, folder, view = {}) {
           if (folder === 'Starred') {
             const ids = await client.search({ flagged: true }, { uid: true });
             count += ids.length;
-            if (ids.length) messages.push(...await fetchBoundedEnvelopeRows(client, ids.slice(-pageSize), { uid: true, sourceFolder: entry.path }));
+            if (ids.length) messages.push(...await withDetails(client, mail, view, await fetchBoundedEnvelopeRows(client, ids.slice(-pageSize), { uid: true, sourceFolder: entry.path })));
           } else {
             const exists = client.mailbox.exists;
             count += exists;
-            if (exists) messages.push(...await fetchBoundedEnvelopeRows(client, recentSequences(exists), { sourceFolder: entry.path }));
+            if (exists) messages.push(...await withDetails(client, mail, view, await fetchBoundedEnvelopeRows(client, recentSequences(exists), { sourceFolder: entry.path })));
           }
         } finally { lock.release(); }
       }
@@ -428,15 +482,20 @@ async function folderData(mail, folder, view = {}) {
     const lock = await client.getMailboxLock(folder, { readOnly: true });
     try {
       const count = client.mailbox.exists;
+      if (view.modern && count && count <= MAX_SORTED_MESSAGES) return { folders, unread, ...await modernFolderPage(client, mail, folder, view, pageSize) };
       const paging = pageWindow(count, pageSize, view.page);
-      const messages = count ? await fetchBoundedEnvelopeRows(client, paging.sequences) : [];
+      const messages = count ? await withDetails(client, mail, view, await fetchBoundedEnvelopeRows(client, paging.sequences)) : [];
       return { folders, count, unread, messages: budgetEnvelopeRows(messages.reverse()), paging };
     } finally { lock.release(); }
   }, ENVELOPE_IMAP_LIMITS);
 }
+function mailCategory(req, folder) { return folder.toLowerCase() === 'inbox' && CATEGORIES.some(([id]) => id === req.query.category) ? req.query.category : ''; }
 async function mailboxView(req, folder, mail = req.session.mail) {
   const settings = await loadMailboxSettings(mail.address);
-  const data = await folderData(mail, folder, { pageSize: settings.pageSize, page: Number(req.query.page) });
+  const data = await folderData(mail, folder, {
+    pageSize: settings.pageSize, page: Number(req.query.page), modern: settings.layout === 'modern',
+    unreadFirst: settings.template.order === 'unread', category: mailCategory(req, folder)
+  });
   data.settings = settings;
   return data;
 }
@@ -463,7 +522,7 @@ function cleanComposeHtml(html) {
 }
 function composeView(req, folder, compose, mail) {
   const existing = (compose.attachments || []).map((a, i) => `<label class="compose-file"><input type="checkbox" name="keepAttachment" value="${i}" checked><span>${icon('attach', 16)} ${esc(a.filename || `Attachment ${i + 1}`)}</span><small>${Math.ceil(a.size / 1024)} KB</small></label>`).join('');
-  return `<div class="reader-top compose-header"><div><p class="reader-kicker">${compose.draftUid ? 'Saved draft' : 'New message'}</p><h2>${compose.draftUid ? 'Edit draft' : 'Compose'}</h2></div></div>
+  return `<div class="reader-top compose-header"><a class="compose-close" href="/mail" title="Close" aria-label="Close">${glyph('close', 18)}</a><div><p class="reader-kicker">${compose.draftUid ? 'Saved draft' : 'New message'}</p><h2>${compose.draftUid ? 'Edit draft' : 'Compose'}</h2></div></div>
     <form class="compose-form" method="post" action="/mail/send" enctype="multipart/form-data" data-composer>${csrfInput(req)}<input type="hidden" name="mailbox" value="${esc(mail.address)}"><input type="hidden" name="draftUid" value="${esc(compose.draftUid || '')}"><input type="hidden" name="forwardFolder" value="${esc(compose.forwardFolder || '')}"><input type="hidden" name="forwardUid" value="${esc(compose.forwardUid || '')}"><input type="hidden" name="bodyText"><input type="hidden" name="bodyHtml">
       <div class="compose-actions compose-actions-top"><button class="primary-action" type="submit">${icon('sent', 17)} Send</button><button class="tool-button" type="submit" formaction="/mail/draft">Save draft</button><button class="tool-button danger-tool" type="submit" formaction="/mail/draft/discard" data-discard-draft>${compose.draftUid ? 'Discard draft' : 'Discard'}</button><span class="compose-autosave-status" role="status" aria-live="polite" data-autosave-status>${compose.draftUid ? 'Draft saved' : ''}</span></div>
       <div class="compose-line"><span>From</span><strong>${esc(mail.address)}</strong></div>
@@ -532,14 +591,51 @@ function accountUnreadBadge(address, unread = 0) {
   const count = Number(unread) || 0;
   return `<span class="account-unread" data-account-unread="${esc(address)}" aria-label="${count} unread messages"${count ? '' : ' hidden'}>${count > 99 ? '99+' : count || ''}</span>`;
 }
-function accountSwitcher(req, currentUnread = 0) {
+function accountSwitcher(req, currentUnread = 0, settings = null) {
   const current = req.session.mail.address;
   const otherAccounts = Object.values(req.session.mailAccounts || {}).filter(account => account.address !== current);
   const signedIn = otherAccounts.map(account => `<form method="post" action="/mail/switch" data-session-address="${esc(account.address)}">${csrfInput(req)}<input type="hidden" name="address" value="${esc(account.address)}"><button class="account-row" type="submit"><span class="account-avatar small">${esc(account.address[0].toUpperCase())}</span><span class="account-copy"><strong>${esc(account.address)}</strong><small>Switch to this mailbox</small></span>${accountUnreadBadge(account.address)}</button></form>`).join('');
-  return `<div class="top-account"><a class="top-settings" href="/mail/settings" title="View settings" aria-label="View settings">${icon('settings', 18)}</a><details class="account-switcher"><summary title="Switch mailbox" aria-label="Open account menu"><span class="account-avatar small">${esc(current[0].toUpperCase())}</span></summary><div class="account-popover"><div class="account-popover-head"><strong>Mailboxes</strong><button type="button" data-close-account aria-label="Close account menu">×</button></div><div class="account-current"><span class="account-avatar">${esc(current[0].toUpperCase())}</span><span class="account-copy"><strong>${esc(current)}</strong><small>Current mailbox</small></span>${accountUnreadBadge(current, currentUnread)}</div><div class="account-list" data-signed-in-accounts>${signedIn ? `<div class="account-list-title">Signed in</div>${signedIn}` : ''}</div><div class="account-list" data-remembered-accounts></div><a class="account-action" href="/mail/login?add=1"><span class="account-action-icon">+</span>Add another account</a><form method="post" action="/mail/logout">${csrfInput(req)}<button class="account-action" type="submit">Sign out of this mailbox</button></form><form method="post" action="/mail/logout-all">${csrfInput(req)}<button class="account-action" type="submit">Sign out of all accounts</button></form></div></details></div>`;
+  return `<div class="top-account">${settings?.layout === 'modern' ? modernTopIcons({ esc, links: settings.links }) : ''}<a class="top-settings" href="/mail/settings" title="View settings" aria-label="View settings">${icon('settings', 18)}</a><details class="account-switcher"><summary title="Switch mailbox" aria-label="Open account menu"><span class="account-avatar small">${esc(current[0].toUpperCase())}</span></summary><div class="account-popover"><div class="account-popover-head"><strong>Mailboxes</strong><button type="button" data-close-account aria-label="Close account menu">×</button></div><div class="account-current"><span class="account-avatar">${esc(current[0].toUpperCase())}</span><span class="account-copy"><strong>${esc(current)}</strong><small>Current mailbox</small></span>${accountUnreadBadge(current, currentUnread)}</div><div class="account-list" data-signed-in-accounts>${signedIn ? `<div class="account-list-title">Signed in</div>${signedIn}` : ''}</div><div class="account-list" data-remembered-accounts></div>${settings?.layout === 'modern' ? '<a class="account-action" href="/mail/settings?tab=security">Manage this mailbox</a>' : ''}<a class="account-action" href="/mail/login?add=1"><span class="account-action-icon">+</span>Add another account</a><form method="post" action="/mail/logout">${csrfInput(req)}<button class="account-action" type="submit">Sign out of this mailbox</button></form><form method="post" action="/mail/logout-all">${csrfInput(req)}<button class="account-action" type="submit">Sign out of all accounts</button></form></div></details></div>`;
+}
+function modernSnapshot(req, folder, data, messages, query, selectedUid) {
+  const paging = data.paging || { page: 1, pages: 1 };
+  const category = mailCategory(req, folder);
+  const extra = `${query ? `&q=${url(query)}` : ''}${paging.page > 1 ? `&page=${paging.page}` : ''}${category ? `&category=${category}` : ''}`;
+  const total = data.unreadCount || 0, from = paging.from || 1, number = value => value.toLocaleString('en-US');
+  const split = !query && total > 0;
+  const list = [];
+  let section = '';
+  messages.forEach((m, index) => {
+    const next = split ? from + index <= total ? 'unread' : 'rest' : '';
+    if (next !== section) {
+      const last = from + messages.length - 1;
+      list.push(next === 'unread'
+        ? modernSection('Unread', `${number(from)}–${number(Math.min(last, total))} of ${number(total)}`, 'unread')
+        : modernSection('Everything else', `${number(Math.max(1, from - total))}–${number(last - total)} of ${number(data.count - total)}`, 'rest'));
+      section = next;
+    }
+    const sender = m.envelope?.from?.[0] || {}, sourceFolder = m.sourceFolder || folder, item = esc(url(sourceFolder) + ':' + m.uid), details = m.details || {};
+    const flagged = m.flags?.has('\\Flagged'), unread = !m.flags?.has('\\Seen'), draft = sourceFolder.toLowerCase() === 'drafts';
+    const name = draft ? 'Draft' : sender.name || sender.address || 'Unknown sender', subject = m.envelope?.subject || '(no subject)', date = m.internalDate || Date.now();
+    const fields = `${csrfInput(req)}<input type="hidden" name="folder" value="${esc(sourceFolder)}">`;
+    const starLabel = flagged ? 'Remove star' : 'Star message';
+    const star = `<form class="row-star" method="post" action="/mail/action">${fields}<input type="hidden" name="uid" value="${m.uid}"><button name="action" value="${flagged ? 'unflag' : 'flag'}" title="${starLabel}" aria-label="${starLabel}" class="${flagged ? 'is-starred' : ''}">${glyph('star')}</button></form>`;
+    const quick = (value, label, icon) => `<button name="action" value="${value}" title="${label}" aria-label="${label}">${glyph(icon)}</button>`;
+    const actions = `<form class="row-actions" method="post" action="/mail/bulk">${fields}<input type="hidden" name="item" value="${item}">${quick('archive', 'Archive', 'archive')}${quick('delete', 'Delete', 'trash')}${unread ? quick('read', 'Mark as read', 'read') : quick('unread', 'Mark as unread', 'unread')}</form>`;
+    const row = modernRow({
+      sender: name, subject, snippet: details.snippet, category: details.category, attachments: details.attachments, important: details.important, unread,
+      selected: m.uid === selectedUid && sourceFolder === folder, time: shortDate(date), iso: new Date(date).toISOString(),
+      href: draft ? `/mail/compose?draft=${m.uid}` : `/mail/message?folder=${url(sourceFolder)}&uid=${m.uid}${extra}`
+    }, { esc, star });
+    list.push(`<div class="message-item${unread ? ' is-unread' : ''}"${next ? ` data-section="${next}"` : ''}><input class="message-select" type="checkbox" name="item" value="${item}" form="bulk-form" data-message-select aria-label="Select ${esc(subject)} from ${esc(name)}">${row}${actions}</div>`);
+  });
+  const empty = query ? 'No recent messages match your search.' : category ? `Nothing here in your ${CATEGORY_SCAN} most recent messages.` : 'Nothing in this folder yet.';
+  const count = query ? `${messages.length} matching recent messages` : messages.length && paging.from ? `${number(paging.from)}–${number(paging.to)} of ${number(data.count)}` : `${number(data.count)} messages`;
+  return { rows: list.join('') || `<div class="list-empty">${empty}</div>`, count, unread: data.unread };
 }
 function listSnapshot(req, folder, data, query, selectedUid) {
   const messages = query ? data.messages.filter(m => `${m.envelope?.subject || ''} ${addressText(m.envelope?.from)}`.toLowerCase().includes(query.toLowerCase())) : data.messages;
+  if (data.settings?.layout === 'modern') return modernSnapshot(req, folder, data, messages, query, selectedUid);
   const list = [];
   let group = '';
   const paging = data.paging || { page: 1, pages: 1 };
@@ -579,6 +675,7 @@ function folderActionControls(req, trashPath) {
 function mailWorkspace(req, folder, data, selected = null, compose = null, settingsView = null, composeMail = req.session.mail) {
   const query = String(req.query.q || '').slice(0, 100).trim();
   const snapshot = listSnapshot(req, folder, data, query, selected?.uid);
+  const modern = data.settings?.layout === 'modern', category = mailCategory(req, folder);
   const standardFolders = ['INBOX', 'Sent', 'Drafts', 'Archive', 'Junk', 'Trash'];
   const trashPath = trashFolder(data.folders)?.path;
   const entries = new Map(data.folders.map(entry => [entry.path, entry]));
@@ -586,10 +683,10 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, setti
     const entry = entries.get(requestedName) || (standardFolders.includes(requestedName) && data.folders.find(item => item.path.toLowerCase() === requestedName.toLowerCase()));
     const name = entry?.path || requestedName;
     const virtual = name === 'Starred' || name === 'All Mail' || ['\\All', '\\Flagged'].includes(entry?.specialUse) || entry?.flags?.has('\\Noselect');
-    const active = !settingsView && name.toLowerCase() === folder.toLowerCase();
+    const active = !settingsView && !category && name.toLowerCase() === folder.toLowerCase();
     const label = esc(folderName(name));
     const unread = data.unread[name.toLowerCase()];
-    return `<div class="folder-row${active ? ' current-folder' : ''}"><a class="folder-link${active ? ' active' : ''}" href="/mail?folder=${url(name)}" aria-label="${label}"${active ? ' aria-current="page"' : ''}>${icon(folderIcon(name), 18)}<span>${label}</span>${unread ? `<small>${unread}</small>` : ''}</a>
+    return `<div class="folder-row${active ? ' current-folder' : ''}"><a class="folder-link${active ? ' active' : ''}" href="/mail?folder=${url(name)}" aria-label="${label}"${active ? ' aria-current="page"' : ''}>${modern ? modernFolderGlyph(name) : icon(folderIcon(name), 18)}<span>${label}</span>${unread ? `<small>${unread}</small>` : ''}</a>
       <button type="button" class="folder-options" data-folder-options="${esc(name)}" data-folder-label="${label}"${virtual ? ' data-folder-view' : ''}${name === trashPath ? ' data-is-trash' : ''} aria-label="Options for ${label}" title="Options for ${label}" aria-controls="folder-action-menu" aria-haspopup="menu" aria-expanded="false">•••</button></div>`;
   };
   const primaryLinks = ['INBOX', 'All Mail', 'Starred', 'Sent', 'Drafts'].map(folderLink).join('');
@@ -599,8 +696,10 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, setti
   const paging = data.paging || { page: 1, pages: 1 };
   const pageLink = (label, page, rel) => page >= 1 && page <= paging.pages ? `<a rel="${rel}" href="/mail?folder=${url(folder)}${page > 1 ? `&page=${page}` : ''}">${label}</a>` : `<span aria-disabled="true">${label}</span>`;
   const pager = paging.pages > 1 && !query ? `<nav class="list-pager" aria-label="Message pages">${pageLink('‹ Newer', paging.page - 1, 'prev')}<span>Page ${paging.page} of ${paging.pages}</span>${pageLink('Older ›', paging.page + 1, 'next')}</nav>` : '';
-  const listHtml = `<section class="mail-list" data-mail-folder="${esc(folder)}" data-page="${paging.page}" data-selected-uid="${selected?.uid || ''}"><div class="list-heading"><div><h1>${esc(folderName(folder))}</h1><span data-message-count>${snapshot.count}</span></div><a class="icon-button" href="/mail?folder=${url(folder)}" title="Refresh">${icon('refresh')}</a></div>${bulkToolbar}<div class="list-scroll">${snapshot.rows}</div>${pager}</section>`;
-  const sidebar = `<aside id="mail-folders" class="mail-sidebar"><a class="sidebar-compose" href="/mail/compose">${icon('compose', 19)}<span>Compose</span></a><nav class="folder-nav primary-folders">${primaryLinks}</nav><details class="sidebar-more" ${['archive', 'junk', 'trash'].includes(folder.toLowerCase()) ? 'open' : ''}><summary>${icon('menu', 17)}<span>More</span></summary><nav class="folder-nav">${moreLinks}</nav></details><div class="sidebar-labels-head"><strong>Labels</strong><details class="label-create"><summary title="Create label" aria-label="Create label">+</summary><form method="post" action="/mail/folders">${csrfInput(req)}<label>New label<input name="name" maxlength="40" required placeholder="Project name"></label><button type="submit">Create</button></form></details></div><nav class="folder-nav label-nav">${customLinks || '<p class="label-empty">No labels yet</p>'}</nav><div class="sidebar-bottom"><a href="/mail/settings">${icon('settings', 17)} Settings</a>${req.session.admin ? `<a href="/admin">${icon('settings', 17)} Administration</a>` : ''}<form method="post" action="/mail/logout">${csrfInput(req)}<button>${icon('arrow', 17)} Sign out</button></form></div></aside>`;
+  const pageHref = page => `/mail?folder=${url(folder)}${category ? `&category=${category}` : ''}${page > 1 ? `&page=${page}` : ''}`;
+  const name = folder.toLowerCase();
+  const listHtml = modern ? `<section class="mail-list" data-mail-folder="${esc(folder)}" data-category="${category}" data-page="${paging.page}" data-selected-uid="${selected?.uid || ''}">${modernToolbar({ csrf: csrfInput(req), folder, esc, url, paging: { page: paging.page, pages: query ? 1 : paging.pages, label: snapshot.count }, junk: name === 'junk', trash: name === 'trash', pageHref })}<div class="list-scroll">${snapshot.rows}</div></section>` : `<section class="mail-list" data-mail-folder="${esc(folder)}" data-page="${paging.page}" data-selected-uid="${selected?.uid || ''}"><div class="list-heading"><div><h1>${esc(folderName(folder))}</h1><span data-message-count>${snapshot.count}</span></div><a class="icon-button" href="/mail?folder=${url(folder)}" title="Refresh">${icon('refresh')}</a></div>${bulkToolbar}<div class="list-scroll">${snapshot.rows}</div>${pager}</section>`;
+  const sidebar = modern ? modernSidebar({ csrf: csrfInput(req), folderLink, folder, category, customLinks, aiActive: settingsView?.id === 'ai' }) : `<aside id="mail-folders" class="mail-sidebar"><a class="sidebar-compose" href="/mail/compose">${icon('compose', 19)}<span>Compose</span></a><nav class="folder-nav primary-folders">${primaryLinks}</nav><details class="sidebar-more" ${['archive', 'junk', 'trash'].includes(folder.toLowerCase()) ? 'open' : ''}><summary>${icon('menu', 17)}<span>More</span></summary><nav class="folder-nav">${moreLinks}</nav></details><div class="sidebar-labels-head"><strong>Labels</strong><details class="label-create"><summary title="Create label" aria-label="Create label">+</summary><form method="post" action="/mail/folders">${csrfInput(req)}<label>New label<input name="name" maxlength="40" required placeholder="Project name"></label><button type="submit">Create</button></form></details></div><nav class="folder-nav label-nav">${customLinks || '<p class="label-empty">No labels yet</p>'}</nav><div class="sidebar-bottom"><a href="/mail/settings">${icon('settings', 17)} Settings</a>${req.session.admin ? `<a href="/admin">${icon('settings', 17)} Administration</a>` : ''}<form method="post" action="/mail/logout">${csrfInput(req)}<button>${icon('arrow', 17)} Sign out</button></form></div></aside>`;
   let reader;
   if (compose) {
     reader = composeView(req, folder, compose, composeMail);
@@ -625,14 +724,29 @@ function mailWorkspace(req, folder, data, selected = null, compose = null, setti
     const moreActions = `<details class="message-more"><summary aria-label="More message actions" title="More message actions">•••</summary><div class="message-more-list"><a href="${replyUrl}">Reply</a><a href="${forwardUrl}">Forward</a>${messageAction('Delete', '', '/mail/delete')}${messageAction('Mark as unread', 'unread')}${folder.toLowerCase() === 'junk' || folder.toLowerCase() === 'trash' ? messageAction('Move to Inbox', 'inbox') : messageAction('Report spam', 'junk')}<button type="button" data-print-message>Print</button><a href="/mail/original?${messageUrl}&download=1">Download message</a><a href="/mail/original?${messageUrl}" target="_blank" rel="noopener">Show original</a></div></details>`;
     const senderLine = `<div class="sender-line"><span class="avatar large" style="--avatar-hue:${[...replyTo].reduce((n,c)=>n+c.charCodeAt(0),0)%360}">${esc((m.from?.value?.[0]?.name || replyTo || '?').slice(0,2).toUpperCase())}</span><div class="sender-meta"><strong>${esc(addressText(m.from?.value))}</strong>${senderDetails}</div><div class="sender-right"><time>${esc(m.date?.toLocaleString() || '')}</time>${messageAction(flagged ? 'Unstar' : 'Star', flagged ? 'unflag' : 'flag', '/mail/action', 'star')}<a href="${quickReplyUrl}" aria-label="${quickReplyLabel}" title="${quickReplyLabel}">${icon('reply', 17)}</a>${moreActions}</div></div>`;
     const footer = `<div class="reader-footer"><a href="${quickReplyUrl}">${icon('reply', 17)} ${quickReplyLabel}</a><a href="${forwardUrl}">${icon('forward', 17)} Forward</a></div>`;
-    reader = `<div class="reader-top"><a class="mobile-back" href="/mail?folder=${url(folder)}">${icon('arrow', 17)} Back to ${esc(folderName(folder))}</a><p class="reader-kicker">${esc(folderName(folder))}</p><h2>${esc(m.subject || '(no subject)')}</h2><div class="reader-actions">${folder.toLowerCase() === 'drafts' ? `<a class="tool-button" href="/mail/compose?draft=${selected.uid}">${icon('compose', 17)} Edit draft</a>` : `<a class="tool-button" href="${replyUrl}">${icon('reply', 17)} Reply</a><a class="tool-button" href="/mail/compose?mode=replyall&${messageUrl}">Reply all</a><a class="tool-button" href="${forwardUrl}">Forward</a>`}<form method="post" action="/mail/delete">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><input type="hidden" name="uid" value="${selected.uid}"><button class="tool-button danger-tool">${icon('trash', 17)} Delete</button></form></div></div>${messageControls(req, folder, data, selected)}${senderLine}${attachments ? `<div class="attachments">${attachments}</div>` : ''}${content}${footer}`;
+    const modernMessage = () => {
+      const index = data.messages.findIndex(row => row.uid === selected.uid && (row.sourceFolder || folder) === folder);
+      const page = data.paging?.page || 1, pages = data.paging?.pages || 1;
+      const step = row => row && `/mail/message?folder=${url(row.sourceFolder || folder)}&uid=${row.uid}${category ? `&category=${category}` : ''}${page > 1 ? `&page=${page}` : ''}`;
+      const place = index < 0 ? '' : `${((data.paging?.from || 1) + index).toLocaleString('en-US')} of ${data.count.toLocaleString('en-US')}`;
+      const kind = CATEGORIES.find(([id]) => id === data.messages[index]?.details?.category);
+      return modernReader({
+        esc, url, csrf: csrfInput(req), folder, folderLabel: folderName(folder), uid: selected.uid, mail: m, flagged, content, messageUrl, serverFilters: bundled,
+        attachments: attachments ? `<div class="attachments">${attachments}</div>` : '', category: name === 'inbox' && kind ? { id: kind[0], label: kind[1] } : null,
+        backHref: pageHref(page), destinations: data.folders.filter(f => f.path.toLowerCase() !== name).map(f => ({ path: f.path, label: folderName(f.path) })), me: req.session.mail.address.toLowerCase(),
+        position: place, newer: index > 0 ? step(data.messages[index - 1]) : index === 0 && page > 1 ? pageHref(page - 1) : '',
+        older: index >= 0 && index < data.messages.length - 1 ? step(data.messages[index + 1]) : index >= 0 && page < pages ? pageHref(page + 1) : ''
+      });
+    };
+    if (modern) reader = modernMessage();
+    else reader = `<div class="reader-top"><a class="mobile-back" href="/mail?folder=${url(folder)}">${icon('arrow', 17)} Back to ${esc(folderName(folder))}</a><p class="reader-kicker">${esc(folderName(folder))}</p><h2>${esc(m.subject || '(no subject)')}</h2><div class="reader-actions">${folder.toLowerCase() === 'drafts' ? `<a class="tool-button" href="/mail/compose?draft=${selected.uid}">${icon('compose', 17)} Edit draft</a>` : `<a class="tool-button" href="${replyUrl}">${icon('reply', 17)} Reply</a><a class="tool-button" href="/mail/compose?mode=replyall&${messageUrl}">Reply all</a><a class="tool-button" href="${forwardUrl}">Forward</a>`}<form method="post" action="/mail/delete">${csrfInput(req)}<input type="hidden" name="folder" value="${esc(folder)}"><input type="hidden" name="uid" value="${selected.uid}"><button class="tool-button danger-tool">${icon('trash', 17)} Delete</button></form></div></div>${messageControls(req, folder, data, selected)}${senderLine}${attachments ? `<div class="attachments">${attachments}</div>` : ''}${content}${footer}`;
   } else {
     reader = `<div class="reader-empty"><div class="empty-art"><div class="empty-letter"></div><div class="empty-envelope"></div></div><h2>Select a message to read</h2><p>Choose an email from the list, or start a new one.</p><a class="empty-compose" href="/mail/compose">${icon('compose', 17)} New message</a></div>`;
   }
   if (selected && req.path === '/mail/message' && !selected.mail._flags?.has('\\Seen')) reader = `<span hidden data-mark-read data-folder="${esc(folder)}" data-uid="${selected.uid}" data-mailbox="${esc(req.session.mail.address)}" data-csrf="${esc(req.session.csrf)}"></span>` + reader;
   const notice = req.query.message && !settingsView ? `<div class="mail-notice">${esc(String(req.query.message).slice(0, 180))}</div>` : '';
-  const toolbar = ribbonChrome(req, folder, data, selected);
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(settingsView ? 'Settings' : compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261212-inboxscroll1"><link rel="stylesheet" href="/preferences.css?v=20261126-passkeys1"><link rel="stylesheet" href="/settings.css?v=20261219-settings1"><link rel="stylesheet" href="/ribbon.css?v=20261207-ribbon"><link rel="stylesheet" href="/accounts.css?v=20261212-accountunread1"><link rel="stylesheet" href="/mail-list.css?v=20261212-unreaddot1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/message-view.css?v=20261212-messageview1"><link rel="stylesheet" href="/brand.css"></head><body class="work-body${selected || compose ? ' has-reader' : ''}${settingsView ? ' settings-open' : ''}" data-mailbox="${esc(req.session.mail.address)}" data-site-name="${esc(config.name)}"><div class="mail-app"><header class="mail-topbar"><a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req, data.unread.inbox || 0)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${settingsView ? renderSettingsPage({ ...settingsView, serverOptions: bundled, endpoints: mailAppEndpoints(), siteName: config.name, mailbox: req.session.mail.address, csrf: csrfInput(req), settings: data.settings, folders: data.folders.map(entry => entry.path), folderName, message: req.query.message }) : `${listHtml}<section class="reader-pane">${reader}</section>`}</div></div>${folderActionControls(req, trashPath)}<script src="/preferences.js?v=20261219-settings1" defer></script><script src="/settings.js?v=20261219-settings1" defer></script><script src="/ribbon.js?v=20261212-messageview1" defer></script><script src="/accounts.js?v=20261212-accountunread1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261219-settings1" defer></script><script src="/mail-alerts.js?v=20261219-settings1" defer></script><script src="/shortcuts.js?v=20261219-settings1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}<script src="/offline.js?v=20261219-settings1" defer></script></body></html>`;
+  const toolbar = modern ? '' : ribbonChrome(req, folder, data, selected);
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#101115"><link rel="icon" href="/site-logo"><title>${esc(settingsView ? settingsView.title || 'Settings' : compose ? 'Compose' : selected?.mail.subject || folderName(folder))} · ${esc(config.name)}</title><link rel="stylesheet" href="/app.css?v=20261219-themes1"><link rel="stylesheet" href="/preferences.css?v=20261219-themes1"><link rel="stylesheet" href="/settings.css?v=20261219-themes1"><link rel="stylesheet" href="/ribbon.css?v=20261219-themes1"><link rel="stylesheet" href="/accounts.css?v=20261219-themes1"><link rel="stylesheet" href="/mail-list.css?v=20261219-themes1">${compose ? '<link rel="stylesheet" href="/composer.css?v=20261211-composescroll2">' : ''}<link rel="stylesheet" href="/message-view.css?v=20261219-themes1"><link rel="stylesheet" href="/brand.css"><link id="mailbox-theme" rel="stylesheet" href="/mailbox-theme.css?v=${esc([data.settings.theme, data.settings.layout, data.settings.photo, data.settings.template.accent.slice(1)].join('-'))}">${modern || settingsView ? '<link rel="stylesheet" href="/modern.css?v=20261219-themes1">' : ''}</head><body class="work-body${selected || compose ? ' has-reader' : ''}${settingsView ? ' settings-open' : ''}${compose ? ' is-composing' : ''}" data-layout="${data.settings.layout}" data-theme-kind="${activeTheme(data.settings)?.kind || 'default'}"${modern ? ` style='${templateStyle(data.settings.template)}'${templateData(data.settings.template)}` : ''} data-mailbox="${esc(req.session.mail.address)}" data-site-name="${esc(config.name)}"><div class="mail-app"><header class="mail-topbar">${modern ? menuButton : ''}<a class="brand" href="/mail"><img src="/site-logo" alt=""><span>${esc(config.name)}</span></a><form class="mail-search" method="get" action="/mail">${icon('search', 19)}<input type="hidden" name="folder" value="${esc(folder)}"><input name="q" value="${esc(query)}" placeholder="Search recent messages" aria-label="Search recent messages"></form>${accountSwitcher(req, data.unread.inbox || 0, data.settings)}</header>${toolbar}${notice}<div class="mail-columns">${sidebar}${settingsView?.page ? settingsView.page : settingsView ? renderSettingsPage({ ...settingsView, filterFrom: req.query.from, aiState: { connected: bridgeConnected(ownerId(req.session.mail.address)), models: aiModels.get(req.session.mail.address.toLowerCase()) }, serverOptions: bundled, endpoints: mailAppEndpoints(), siteName: config.name, mailbox: req.session.mail.address, csrf: csrfInput(req), settings: data.settings, folders: data.folders.map(entry => entry.path), folderName, message: req.query.message }) : `${listHtml}<section class="reader-pane">${reader}</section>`}${modern ? modernRail() : ''}</div></div>${folderActionControls(req, trashPath)}<script src="/preferences.js?v=20261219-settings1" defer></script><script src="/settings.js?v=20261219-settings1" defer></script><script src="/theme-picker.js?v=20261219-themes1" defer></script><script src="/ribbon.js?v=20261212-messageview1" defer></script><script src="/accounts.js?v=20261212-accountunread1" defer></script><script src="/webauthn-browser.js" defer></script><script src="/passkey-settings.js?v=20261126-passkeys1" defer></script><script src="/folder-actions.js?v=20261127" defer></script><script src="/mail-list.js?v=20261219-themes1" defer></script><script src="/mail-alerts.js?v=20261219-settings1" defer></script><script src="/shortcuts.js?v=20261219-settings1" defer></script>${compose ? '<script src="/composer.js?v=20261211-autosave2" defer></script>' : ''}<script src="/offline.js?v=20261219-themes1" defer></script></body></html>`;
 }
 app.get('/mail', requireMail, async (req, res) => { const folder = String(req.query.folder || 'INBOX'); const data = await mailboxView(req, folder); res.type('html').send(mailWorkspace(req, folder, data)); });
 app.get('/mail/inbox-status', requireMailJson, async (req, res) => {
@@ -669,7 +783,7 @@ app.get('/mail/list-updates', requireMailJson, async (req, res) => {
   if (mail !== req.session.mail) return res.sendStatus(409);
   res.json(listSnapshot(req, folder, data, query, Number(req.query.uid)));
 });
-const optionWork = new Set();
+const optionWork = new Set(), aiModels = new Map();
 const serverOptionMessages = new Set(['Enter one valid forwarding address', 'A mailbox cannot forward to itself', 'Automatic reply is too long', 'Write the automatic reply before turning it on', 'Choose a valid last day', 'Invalid auto-reply expiry date', 'This mailbox already has the maximum of 100 filters', 'Invalid forwarding address', 'Invalid destination folder', 'Filter not found', 'Password must be at least 12 characters']);
 async function mailboxOption(mail, action, values = {}) {
   if (!bundled) throw new OptionError('This setting is not available with this mail server');
@@ -735,6 +849,153 @@ app.post('/mail/settings/signature', requireMail, checkCsrf, optionRoute('genera
   if (signature.length > 2000) throw new OptionError('Keep the signature under 2,000 characters');
   await saveMailboxSettings(mail.address, { signature });
   return 'Signature saved';
+}));
+app.get('/mailbox-theme.css', async (req, res) => {
+  res.type('css').set('Cache-Control', 'no-cache');
+  if (!req.session.mail) return res.send('');
+  const settings = await loadMailboxSettings(req.session.mail.address);
+  const preview = String(req.query.theme || '');
+  res.send(mailboxThemeCss(settings, preview && isTheme(preview, { photo: 1 }) ? preview : settings.theme));
+});
+app.get('/mail/theme-photo', requireMail, async (req, res) => {
+  let photo;
+  try { photo = await readFile(themePhotoPath(req.session.mail.address)); } catch { return res.sendStatus(404); }
+  res.type('jpeg').set('Cache-Control', 'private, max-age=86400').set('X-Content-Type-Options', 'nosniff').send(photo);
+});
+const photoUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024, files: 1, fields: 4, fieldSize: 4096, parts: 6 } }).single('photo');
+app.post('/mail/settings/theme', requireMail, photoUpload, checkCsrf, optionRoute('themes', async (req, mail) => {
+  const theme = String(req.body.theme || ''), changes = { theme };
+  if (theme === 'my-photo' && req.file) {
+    const image = req.file.buffer;
+    if (image.length < 4 || image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) throw new OptionError('Choose a photo your browser can open');
+    await mkdir(mailboxSettingsDir, { recursive: true });
+    await writeFile(themePhotoPath(mail.address), image, { mode: 0o600 });
+    changes.photo = Date.now();
+  }
+  const photo = changes.photo || (await loadMailboxSettings(mail.address)).photo;
+  if (!isTheme(theme, { photo })) throw new OptionError('Choose a theme from the list');
+  await saveMailboxSettings(mail.address, changes);
+  return 'Theme saved';
+}));
+app.post('/mail/settings/theme/remove-photo', requireMail, checkCsrf, optionRoute('themes', async (req, mail) => {
+  const settings = await loadMailboxSettings(mail.address);
+  await saveMailboxSettings(mail.address, { photo: 0, theme: settings.theme === 'my-photo' ? 'default' : settings.theme });
+  await unlink(themePhotoPath(mail.address)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+  return 'Your photo was deleted';
+}));
+app.post('/mail/settings/layout', requireMail, checkCsrf, optionRoute('themes', async (req, mail) => {
+  const layout = req.body.layout === 'modern' ? 'modern' : 'classic';
+  await saveMailboxSettings(mail.address, { layout });
+  return layout === 'modern' ? 'Modern layout is on. Customize it in the template editor below.' : 'Classic layout is on';
+}));
+app.post('/mail/settings/template', requireMail, checkCsrf, optionRoute('themes', async (req, mail) => {
+  await saveMailboxSettings(mail.address, { template: req.body.reset ? normalizeTemplate() : normalizeTemplate(req.body, true) });
+  return req.body.reset ? 'Template is back to the standard look' : 'Template saved';
+}));
+function aiDigestPath(address) { return mailboxSettingsPath(address).replace(/\.json$/, '.ai.json'); }
+const ownerId = address => path.basename(mailboxSettingsPath(address), '.json');
+const aiWork = new Map();
+async function loadDigest(address) { try { return normalizeDigest(JSON.parse(await readFile(aiDigestPath(address), 'utf8'))); } catch { return null; } }
+async function saveDigest(address, digest) { await mkdir(mailboxSettingsDir, { recursive: true }); await writeFile(aiDigestPath(address), JSON.stringify(digest), { mode: 0o600 }); }
+async function aiMessages(mail) {
+  return withImap(mail, async client => {
+    const lock = await client.getMailboxLock('INBOX', { readOnly: true });
+    try {
+      const count = client.mailbox.exists;
+      if (!count) return [];
+      const cutoff = Date.now() - 21 * 86400000;
+      const rows = (await fetchBoundedEnvelopeRows(client, pageWindow(count, DIGEST_MESSAGES, 1).sequences)).filter(row => new Date(row.internalDate).getTime() > cutoff).reverse();
+      const details = await messageDetails(client, mail.address, rows.map(row => row.uid));
+      return rows.map(row => ({ uid: row.uid, from: addressText(row.envelope.from), subject: row.envelope.subject, date: new Date(row.internalDate).toISOString(), unread: !row.flags?.has('\\Seen'), text: details.get(row.uid)?.text || '' }));
+    } finally { lock.release(); }
+  }, ENVELOPE_IMAP_LIMITS);
+}
+function startDigest(mail, ai) {
+  const key = mail.address.toLowerCase();
+  if (aiWork.get(key)?.running) return;
+  if ([...aiWork.values()].filter(work => work.running).length >= 4) { aiWork.set(key, { error: 'AI Inbox is busy. Try again in a minute.' }); return; }
+  aiWork.set(key, { running: true });
+  (async () => {
+    const secret = ai.mode === 'api' ? await unprotectPassword('ai-key:' + key, ai.secret) : '';
+    const digest = await makeDigest({ ai, key: secret, owner: ownerId(mail.address), rows: await aiMessages(mail) });
+    await saveDigest(mail.address, { ...digest, updated: Date.now(), hidden: {} });
+    aiWork.delete(key);
+  })().catch(error => {
+    if (!(error instanceof AiError)) console.error('AI Inbox failed:', error?.message || error);
+    aiWork.set(key, { error: error instanceof AiError ? error.message : 'AI Inbox could not finish. Try again in a moment.' });
+  });
+}
+app.get('/mail/ai', requireMail, async (req, res) => {
+  const mail = req.session.mail, data = await mailboxView(req, 'INBOX');
+  if (req.session.mail !== mail) return res.redirect('/mail/ai');
+  const work = aiWork.get(mail.address.toLowerCase()) || {}, digest = await loadDigest(mail.address), ai = data.settings.ai;
+  if (work.error) aiWork.delete(mail.address.toLowerCase());
+  const name = mail.address.split('@')[0].replace(/[._+-].*$/, '').replace(/^./, letter => letter.toUpperCase());
+  const page = aiInboxPage({ esc, csrf: csrfInput(req), name, ai, digest: digest && visibleDigest(digest), running: Boolean(work.running), error: work.error, ready: ai.mode !== 'plan' || bridgeConnected(ownerId(mail.address)) });
+  res.type('html').send(mailWorkspace(req, 'INBOX', data, null, null, { page, title: 'AI Inbox', id: 'ai' }));
+});
+app.get('/mail/ai/status', requireMailJson, async (req, res) => {
+  const { ai } = await loadMailboxSettings(req.session.mail.address);
+  res.json({ running: Boolean(aiWork.get(req.session.mail.address.toLowerCase())?.running), connected: ai.mode === 'plan' && bridgeConnected(ownerId(req.session.mail.address)) });
+});
+app.post('/mail/ai/refresh', requireMail, checkCsrf, async (req, res) => {
+  const { ai } = await loadMailboxSettings(req.session.mail.address);
+  if (ai.mode !== 'off') startDigest(req.session.mail, ai);
+  res.redirect(303, '/mail/ai');
+});
+app.post('/mail/ai/item', requireMail, checkCsrf, async (req, res) => {
+  const digest = await loadDigest(req.session.mail.address), id = String(req.body.id || '');
+  if (digest && [...digest.todos, ...digest.topics].some(item => item.id === id)) {
+    const tomorrow = new Date(); tomorrow.setDate(tomorrow.getDate() + 1); tomorrow.setHours(8, 0, 0, 0);
+    digest.hidden[id] = req.body.action === 'later' ? tomorrow.getTime() : 0;
+    await saveDigest(req.session.mail.address, digest);
+  }
+  res.redirect(303, '/mail/ai');
+});
+app.post('/mail/settings/ai', requireMail, checkCsrf, optionRoute('ai', async (req, mail) => {
+  const address = mail.address, current = (await loadMailboxSettings(address)).ai, mode = String(req.body.mode || '');
+  if (mode === 'off') {
+    await saveMailboxSettings(address, { ai: {} });
+    await unlink(aiDigestPath(address)).catch(error => { if (error.code !== 'ENOENT') throw error; });
+    return 'AI Inbox is off. Its key and saved summary were deleted.';
+  }
+  const provider = String(req.body.provider || ''), model = String(req.body.model || '').trim(), key = String(req.body.key || '').trim();
+  const known = (mode === 'plan' ? PLAN_PROVIDERS : mode === 'api' ? API_PROVIDERS : []).find(item => item.id === provider);
+  if (!known) throw new OptionError('Choose an AI service from the list');
+  if (model && !validModel(model)) throw new OptionError('Check the model name');
+  if (mode === 'plan') {
+    if (known.needsModel && !model) throw new OptionError(`Enter the model to use in ${known.label}`);
+    await saveMailboxSettings(address, { ai: { mode, provider, model, bridge: current.bridge } });
+    return 'Saved. Connect your computer below to finish.';
+  }
+  const kept = current.mode === 'api' && current.provider === provider ? current.secret : '';
+  if (!key && !kept) throw new OptionError(`Enter your ${known.label} API key`);
+  if (key.length > 400 || /[^\x21-\x7e]/.test(key)) throw new OptionError('That does not look like an API key');
+  let models;
+  try { models = await listModels(provider, key || await unprotectPassword('ai-key:' + address.toLowerCase(), kept)); }
+  catch (error) { if (error instanceof AiError) throw new OptionError(error.message); throw error; }
+  const secret = key ? await protectPassword('ai-key:' + address.toLowerCase(), key) : kept;
+  await saveMailboxSettings(address, { ai: { mode, provider, model, secret } });
+  aiModels.set(address.toLowerCase(), models);
+  if (!model) return 'Key accepted. Now pick a model and save again.';
+  return 'AI Inbox is ready. Open it from the folder list.';
+}));
+app.post('/mail/settings/ai/connect', requireMail, checkCsrf, async (req, res) => {
+  const mail = req.session.mail, { ai } = await loadMailboxSettings(mail.address);
+  if (ai.mode !== 'plan') return settingsRedirect(res, 'ai', 'Error: Choose an AI plan first');
+  const bridge = createBridgeToken(ownerId(mail.address));
+  await saveMailboxSettings(mail.address, { ai: { ...ai, bridge: bridge.stored } });
+  const data = await mailboxView(req, 'INBOX');
+  if (req.session.mail !== mail) return res.redirect('/mail/settings?tab=ai');
+  res.type('html').send(mailWorkspace(req, 'INBOX', data, null, null, { tab: 'ai', bridgeToken: bridge.token, origin: `${req.protocol}://${req.get('host')}` }));
+});
+app.post('/mail/settings/links', requireMail, checkCsrf, optionRoute('links', async (req, mail) => {
+  const names = [].concat(req.body.name || []), urls = [].concat(req.body.url || []);
+  const filled = urls.map((value, index) => ({ name: names[index], url: value })).filter(item => String(item.url || '').trim());
+  const links = normalizeLinks(filled);
+  if (links.length < Math.min(filled.length, MAX_LINKS)) throw new OptionError('Check the web addresses. Each one should look like example.com');
+  await saveMailboxSettings(mail.address, { links });
+  return links.length ? 'Links saved. Find them under the dots at the top right.' : 'Your links were removed';
 }));
 app.post('/mail/settings/general', requireMail, checkCsrf, optionRoute('general', async (req, mail) => {
   await saveMailboxSettings(mail.address, normalizePreferences(req.body));
@@ -853,24 +1114,27 @@ app.get('/mail/original', requireMail, async (req, res) => {
     res.set('Content-Disposition', `attachment; filename="message-${uid}.eml"`);
     return res.type('message/rfc822').send(source);
   }
+  const checks = String([].concat(parsed.headers.get('authentication-results') || [])[0] || '');
+  const spf = /^\s*(\w+)/.exec(String([].concat(parsed.headers.get('received-spf') || [])[0] || ''))?.[1] || /\bspf=(\w+)/i.exec(checks)?.[1] || '';
   const detailRows = [
-    ['Message ID', parsed.messageId || ''], ['Date', parsed.date?.toLocaleString() || ''],
-    ['From', addressText(parsed.from?.value)], ['To', addressText(parsed.to?.value)],
-    ['Subject', parsed.subject || '']
-  ].map(([label, value]) => `<tr><th>${esc(label)}</th><td>${esc(value)}</td></tr>`).join('');
+    ['Message ID', parsed.messageId || ''],
+    ['Created at:', parsed.date ? parsed.date.toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''],
+    ['From:', addressText(parsed.from?.value)], ['To:', addressText(parsed.to?.value)], ['Subject:', parsed.subject || ''],
+    ['SPF:', spf.toUpperCase()], ['DKIM:', (/\bdkim=(\w+)/i.exec(checks)?.[1] || '').toUpperCase()], ['DMARC:', (/\bdmarc=(\w+)/i.exec(checks)?.[1] || '').toUpperCase()]
+  ].filter(([, value]) => value).map(([label, value]) => `<tr><th scope="row">${esc(label)}</th><td>${esc(value)}</td></tr>`).join('');
   const href = `/mail/original?folder=${url(folder)}&uid=${uid}`;
   const previewLimit = 512 * 1024;
   const preview = source.subarray(0, previewLimit).toString('utf8');
   const truncated = source.length > previewLimit;
-  res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
-  res.type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Original message · ${esc(config.name)}</title><style>html{color-scheme:dark}body{margin:0;background:#171b20;color:#e8edf4;font:14px/1.5 system-ui,Arial,sans-serif}main{max-width:1200px;margin:auto;padding:24px}a{color:#ff950d}header{display:flex;gap:20px;align-items:center;flex-wrap:wrap}h1{margin:0;font-size:24px}table{border-collapse:collapse;width:100%;margin:24px 0}th,td{border:1px solid #39424d;padding:9px 12px;text-align:left;vertical-align:top;overflow-wrap:anywhere}th{width:130px;color:#b8c2cf}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#0f1318;border:1px solid #39424d;border-radius:8px;padding:18px;max-height:65vh;overflow:auto}small{color:#b8c2cf}</style></head><body><main><header><h1>Original message</h1><a href="/mail/message?folder=${url(folder)}&uid=${uid}">Back to message</a><a href="${href}&download=1">Download original (.eml)</a></header><table>${detailRows}</table><small>Raw source${truncated ? ` · Showing the first ${previewLimit.toLocaleString()} bytes of ${source.length.toLocaleString()} bytes. Download the .eml for the full message.` : ''}</small><pre>${esc(preview)}</pre></main></body></html>`);
+  res.set('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; base-uri 'none'; form-action 'none'");
+  res.type('html').send(`<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Original message · ${esc(config.name)}</title><style>html{color-scheme:light}body{margin:0;background:#eee;color:#000;font:16px/1.4 Arial,sans-serif}main{background:#fff;border-bottom:1px solid #bbb}main>div,section{box-sizing:border-box;width:min(80%,2036px);margin:auto}h1{margin:0;padding:18px 25px;font-size:20px;font-weight:400}table{border-collapse:collapse;width:100%;border:1px solid #ddd}tr{border-bottom:1px solid #ddd}th,td{padding:10px 20px;text-align:left;vertical-align:top;font-weight:400;overflow-wrap:anywhere}th{width:265px}tr:first-child td{color:#188038}.actions{display:flex;align-items:center;justify-content:space-between;padding:42px 36px 34px 45px;font-size:14px}a{color:#15c;text-decoration:none}button{padding:11px 7px;border:1px solid #3079ed;border-radius:2px;background:#4d90fe;color:#fff;font:bold 11px Arial,sans-serif;cursor:pointer}section{margin:26px auto;background:#fff;border:1px solid #ddd;border-radius:4px;padding:38px 29px}pre{margin:0;white-space:pre-wrap;overflow-wrap:anywhere;color:#555;font:13px/17px Consolas,"Courier New",monospace}small{display:block;margin-top:20px;color:#555}@media(max-width:700px){main>div,section{width:100%}th{width:90px}}</style></head><body><main><div><h1>Original Message</h1><table>${detailRows}</table><div class="actions"><a href="${esc(href)}&download=1">Download Original</a><button type="button" data-copy-original>Copy to clipboard</button></div></div></main><section><pre>${esc(preview)}</pre>${truncated ? '<small>Only the first 512 KB is shown. Download the original for the rest.</small>' : ''}</section><script src="/original.js"></script></body></html>`);
 });
 app.get('/mail/render', requireMail, async (req, res) => {
   const folder = String(req.query.folder || 'INBOX'), uid = Number(req.query.uid);
   if (!Number.isSafeInteger(uid) || uid < 1) throw new Error('Invalid message');
   const m = await getParsed(req.session.mail, folder, uid);
   const dark = req.query.theme === 'dark';
-  const palette = readerColors(config.theme, config.accent, !dark);
+  const palette = (dark && mailboxReaderColors(await loadMailboxSettings(req.session.mail.address), false)) || readerColors(config.theme, config.accent, !dark);
   const rendered = renderMessageHtml(m, { dark: !palette.light });
   const html = m.html ? rendered.body : `<pre>${esc(m.text || '')}</pre>`;
   res.removeHeader('X-Frame-Options');

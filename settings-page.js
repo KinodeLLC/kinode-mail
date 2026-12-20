@@ -1,14 +1,18 @@
 // The Settings page: one tab at a time, shown in place of the message list and
 // reading pane.
+import { aiTab, linksTab, themesTab } from './settings-extras.js';
 import { MAX_FILTERS, PAGE_SIZES, describeFilter } from './mailbox-options.js';
 
 export const SETTINGS_TABS = [
   ['general', 'General'],
   ['display', 'Display'],
+  ['themes', 'Themes'],
   ['forwarding', 'Forwarding and mail apps'],
   ['autoreply', 'Automatic reply'],
   ['filters', 'Filters and blocked senders'],
   ['offline', 'Offline'],
+  ['ai', 'AI Inbox'],
+  ['links', 'Links'],
   ['security', 'Password and passkeys']
 ];
 export const SERVER_OPTION_TABS = ['forwarding', 'autoreply', 'filters'];
@@ -130,7 +134,7 @@ function autoreplyTab({ csrf, options, optionsError }) {
     <div class="form-actions"><button class="primary-action" type="submit">Save automatic reply</button></div></form>`, { scope: 'Applied by the mail server' });
 }
 
-function filtersTab({ csrf, options, optionsError, folders, folderName }) {
+function filtersTab({ csrf, options, optionsError, folders, folderName, filterFrom }) {
   if (!options) return card('Filters', 'Sort mail as it arrives.', unavailable(optionsError));
   const existing = options.filters.map(rule => {
     const text = describeFilter(rule, folderName);
@@ -141,7 +145,7 @@ function filtersTab({ csrf, options, optionsError, folders, folderName }) {
   const full = options.filters.length + options.blocked.length >= MAX_FILTERS;
   const create = full ? `<p class="form-note">This mailbox has the maximum of ${MAX_FILTERS} filters and blocked senders. Delete one to add another.</p>` : `<form class="rule-form" method="post" action="/mail/settings/filters">${csrf}
     <h3>Create a filter</h3><p class="form-note">A message must match every box you fill in.</p>
-    <div class="field-grid">${field('From', '<input type="text" name="from" maxlength="200" autocomplete="off" placeholder="newsletter@example.com">')}${field('To', '<input type="text" name="to" maxlength="200" autocomplete="off">')}${field('Subject contains', '<input type="text" name="subject" maxlength="200" autocomplete="off">')}${field('Body contains', '<input type="text" name="body" maxlength="200" autocomplete="off">')}</div>
+    <div class="field-grid">${field('From', `<input type="text" name="from" maxlength="200" autocomplete="off" placeholder="newsletter@example.com" value="${esc(String(filterFrom || '').slice(0, 200))}">`)}${field('To', '<input type="text" name="to" maxlength="200" autocomplete="off">')}${field('Subject contains', '<input type="text" name="subject" maxlength="200" autocomplete="off">')}${field('Body contains', '<input type="text" name="body" maxlength="200" autocomplete="off">')}</div>
     <fieldset class="choice-group rule-actions"><legend>When a message matches</legend>
       <label class="choice"><input type="radio" name="action" value="move" checked><span><strong>Move it to</strong></span><select name="folder" aria-label="Folder">${targets}</select></label>
       <label class="choice"><input type="radio" name="action" value="forward"><span><strong>Forward it to</strong></span><input type="email" name="forwardTo" maxlength="254" autocomplete="off" placeholder="name@example.com" aria-label="Forward to"></label>
@@ -184,7 +188,7 @@ function securityTab({ csrf, serverOptions }) {
 export function renderSettingsPage(view) {
   const tab = settingsTab(view.tab, view.serverOptions);
   const tabs = settingsTabs(view.serverOptions).map(([id, label]) => `<a href="/mail/settings?tab=${id}"${id === tab ? ' class="active" aria-current="page"' : ''}>${label}</a>`).join('');
-  const body = { general: generalTab, display: displayTab, forwarding: forwardingTab, autoreply: autoreplyTab, filters: filtersTab, offline: offlineTab, security: securityTab }[tab](view);
+  const body = { general: generalTab, display: displayTab, forwarding: forwardingTab, autoreply: autoreplyTab, filters: filtersTab, offline: offlineTab, security: securityTab, themes: themesTab, ai: aiTab, links: linksTab }[tab](view, { card, choice });
   const message = String(view.message || '').slice(0, 180);
   const failed = message.startsWith('Error:');
   const notice = message ? `<p class="settings-notice${failed ? ' is-error' : ''}" role="${failed ? 'alert' : 'status'}">${esc(failed ? message.slice(6).trim() : message)}</p>` : '';

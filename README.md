@@ -103,6 +103,9 @@ Settings open as a page inside webmail at `/mail/settings?tab=<name>`.
 
 - **General**: messages per page (25, 50, or 75), default reply, external images, desktop notifications, the new mail sound, keyboard shortcuts, and the signature.
 - **Display**: contrast, text size, list density, reading pane layout, and message colors.
+- **Themes**: 11 background pictures, 14 color themes, or the person's own photo. The **Modern** layout shows one full-width list with categories and message previews, and adds a template editor for text size, spacing, colors, and what each row shows. **Classic** keeps the ribbon and reading pane.
+- **AI Inbox**: a page of suggested to-dos and topics from up to 50 recent Inbox messages. It is off until a person picks a service.
+- **Links**: the person's own links, opened from the dots at the top right of the Modern layout.
 - **Mail apps**: the IMAP and SMTP settings for other mail apps.
 - **Offline**: keeps recent mail in the browser for reading and searching without a connection, and holds messages sent offline in an Outbox until the connection returns. Each person turns it on per browser.
 - **Passkeys**: adds and removes passkeys and hardware keys.
@@ -110,6 +113,15 @@ Settings open as a page inside webmail at `/mail/settings?tab=<name>`.
 With the bundled hMailServer, Settings also has forwarding, automatic replies, filters, blocked senders, and mailbox password changes. `mailbox-hmail.ps1` signs in to hMailServer as the mailbox itself and changes only that mailbox. Turning on forwarding and changing the password ask for the current mailbox password. Other mail servers do not show these options.
 
 Page size, default reply, image, and signature choices save with the mailbox in the data directory. Display, notification, shortcut, and offline choices save in the browser.
+
+### AI Inbox
+
+Each person connects their own AI service in one of two ways:
+
+- **An API key** for OpenAI, Anthropic, Google Gemini, xAI, Mistral, DeepSeek, Groq, OpenRouter, Together AI, Fireworks AI, Cerebras, Cohere, Perplexity, Novita AI, or Chutes. The key is stored encrypted in the data directory.
+- **A plan or app on their own computer**: Claude Code, Codex, Gemini CLI, Ollama, or LM Studio. `mail-helper.mjs` runs on that computer, asks the mail server for work using a code made for that mailbox, and runs the app with its tools off. The AI sign-in stays on that computer.
+
+Updating the page sends the senders, subjects, dates, and opening text of recent messages to the chosen service. The summary is saved with the mailbox and is deleted when AI Inbox is turned off.
 
 ## Mail behavior
 

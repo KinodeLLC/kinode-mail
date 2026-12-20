@@ -37,15 +37,16 @@ function readable(color, fallback, backgrounds) {
   return fallback;
 }
 
-export function readerColors(id, accent, lightPane = false) {
-  const p = paletteFor(id);
+export function readerColors(id, accent, lightPane = false) { return paletteReader(paletteFor(id), accent, lightPane); }
+export function paletteReader(p, accent, lightPane = false) {
   const text = lightPane ? '#202833' : p.text;
   const background = lightPane ? '#f6f7f9' : p.reader;
   return { text, link: readable(accentFor(p, accent), text, [background]), light: lightPane || p.light };
 }
 
-export function themeCss(id, customAccent) {
-  const p = paletteFor(id), accent = accentFor(p, customAccent);
+export function themeCss(id, customAccent) { return paletteCss(paletteFor(id), customAccent); }
+export function paletteCss(p, customAccent) {
+  const accent = accentFor(p, customAccent);
   const pole = p.light ? '#000000' : '#ffffff';
   const raised = mix(p.reader, pole, 0.055), hover = mix(p.reader, pole, 0.095);
   const selection = mix(p.panel, accent, p.light ? 0.13 : 0.18);

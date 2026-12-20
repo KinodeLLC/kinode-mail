@@ -73,7 +73,8 @@ if (bulkForm) {
     folder: list.dataset.mailFolder,
     q: new URL(location.href).searchParams.get('q') || '',
     uid: list.dataset.selectedUid,
-    page: list.dataset.page || '1'
+    page: list.dataset.page || '1',
+    category: list.dataset.category || ''
   });
   let busy = false, stopped = false, lastRows;
   async function refreshList() {
