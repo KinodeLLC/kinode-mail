@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import test from 'node:test';
-import { createBridgeToken, finishBridgeJob, makeDigest, nextBridgeJob, normalizeAi, normalizeLinks, parseDigest, readBridgeToken, visibleDigest } from '../mail-ai.js';
+import { connectFile, createBridgeToken, finishBridgeJob, makeDigest, nextBridgeJob, normalizeAi, normalizeLinks, parseDigest, readBridgeToken, visibleDigest } from '../mail-ai.js';
 import { DEFAULT_TEMPLATE, activeTheme, colorThemes, isTheme, mailboxThemeCss, normalizeAppearance, normalizeTemplate, photoThemes } from '../mail-themes.js';
 import { categorize, htmlText, messageDetails, snippetText } from '../message-snippet.js';
 import { listInfo } from '../modern-reader.js';
@@ -79,6 +79,15 @@ test('AI answers are checked against the messages that were sent', () => {
   assert.equal(visibleDigest({ ...digest, hidden: { [item.id]: 0 } }).todos.length, 0);
   assert.equal(visibleDigest({ ...digest, hidden: { [item.id]: 100 } }, 50).todos.length, 0);
   assert.equal(visibleDigest({ ...digest, hidden: { [item.id]: 100 } }, 150).todos.length, 1);
+});
+
+test('the connect file only carries a checked address and code', () => {
+  const { token } = createBridgeToken(owner);
+  const file = connectFile('https://mail.example.test', token);
+  assert.ok(file.includes(`echo {"site":"https://mail.example.test","code":"${token}"}`));
+  assert.ok(file.split('\r\n').length > 10);
+  assert.throws(() => connectFile('https://mail.example.test&calc', token));
+  assert.throws(() => connectFile('https://mail.example.test', token + '&calc'));
 });
 
 test('the helper needs its own code and answers its own jobs', async () => {

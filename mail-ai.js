@@ -90,6 +90,15 @@ export function createBridgeToken(owner) {
   const secret = randomBytes(32).toString('base64url');
   return { token: `${owner}.${secret}`, stored: sha(secret) };
 }
+// A Windows file that sets the helper up when the person opens it.
+export function connectFile(origin, token) {
+  if (!/^https?:\/\/[a-z0-9.-]+(?::\d{1,5})?$/i.test(origin) || !/^[0-9a-f]{64}\.[\w-]{43}$/.test(token)) throw new AiError('This address cannot be used to connect a computer.');
+  return ['@echo off', 'title Connect AI Inbox', 'setlocal', 'set "FOLDER=%LOCALAPPDATA%\\KinodeMailHelper"',
+    'where node >nul 2>nul', 'if errorlevel 1 (', '  echo This computer needs Node.js first. Its download page is opening now.', '  echo Install it, then open this file again.', '  start "" https://nodejs.org/en/download', '  pause', '  exit /b 1', ')',
+    'if not exist "%FOLDER%" mkdir "%FOLDER%"', `curl.exe -fsSL -o "%FOLDER%\\mail-helper.mjs" ${origin}/mail-helper.mjs`, 'if errorlevel 1 (', '  echo Could not reach your mail site. Check your connection and open this file again.', '  pause', '  exit /b 1', ')',
+    `>"%FOLDER%\\connect.json" echo {"site":"${origin}","code":"${token}"}`, 'node "%FOLDER%\\mail-helper.mjs" --install', 'if errorlevel 1 (', '  pause', '  exit /b 1', ')',
+    'echo You can close this window and go back to your mail.', '%SystemRoot%\\System32\\timeout.exe /t 8 >nul', '(goto) 2>nul & del "%~f0"', ''].join('\r\n');
+}
 export function readBridgeToken(header) {
   const match = /^Bearer ([0-9a-f]{64})\.([\w-]{43})$/.exec(String(header || ''));
   return match ? { owner: match[1], matches: stored => /^[0-9a-f]{64}$/.test(stored || '') && timingSafeEqual(Buffer.from(sha(match[2])), Buffer.from(stored)) } : null;

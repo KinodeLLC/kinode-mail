@@ -162,6 +162,20 @@
     });
   }
 
+  // ---- Helper on this computer ----
+  const helper = document.querySelector('[data-helper-status]');
+  if (helper && !helper.textContent.startsWith('Connected')) {
+    const wait = async () => {
+      try {
+        const response = await fetch('/mail/ai/status', { cache: 'no-store', headers: { Accept: 'application/json' } });
+        if (response.ok && (await response.json()).connected) { helper.innerHTML = '<strong>Connected.</strong> <a href="/mail/ai">Open AI Inbox</a>'; return; }
+        if (response.status === 401) return;
+      } catch { /* The next check retries. */ }
+      setTimeout(wait, 4000);
+    };
+    setTimeout(wait, 4000);
+  }
+
   // ---- AI Inbox ----
   if (document.querySelector('[data-ai-running]')) {
     const check = async () => {

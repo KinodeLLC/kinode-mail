@@ -119,7 +119,7 @@ Page size, default reply, image, and signature choices save with the mailbox in 
 Each person connects their own AI service in one of two ways:
 
 - **An API key** for OpenAI, Anthropic, Google Gemini, xAI, Mistral, DeepSeek, Groq, OpenRouter, Together AI, Fireworks AI, Cerebras, Cohere, Perplexity, Novita AI, or Chutes. The key is stored encrypted in the data directory.
-- **A plan or app on their own computer**: Claude Code, Codex, Gemini CLI, Ollama, or LM Studio. `mail-helper.mjs` runs on that computer, asks the mail server for work using a code made for that mailbox, and runs the app with its tools off. The AI sign-in stays on that computer.
+- **A plan or app on their own computer**: Claude Code, Codex, Gemini CLI, Ollama, or LM Studio. On Windows, **Connect this computer** in Settings downloads a file that installs a small helper and starts it at each sign-in. On Mac or Linux, Settings shows the command to run. The helper, `mail-helper.mjs`, asks the mail server for work using a code made for that mailbox, and runs the app with its tools off. The AI sign-in stays on that computer.
 
 Updating the page sends the senders, subjects, dates, and opening text of recent messages to the chosen service. The summary is saved with the mailbox and is deleted when AI Inbox is turned off.
 
