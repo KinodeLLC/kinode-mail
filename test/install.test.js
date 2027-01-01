@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
-import { capturePosixTarget, verifyPosixTarget } from '../installer-path.mjs';
+import { assertDarwinAclSafe, capturePosixTarget, verifyPosixTarget } from '../installer-path.mjs';
 
 const installer = fileURLToPath(new URL('../install.mjs', import.meta.url));
 
@@ -170,4 +170,23 @@ test('POSIX target identity check rejects symlink and directory replacement', { 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('Darwin ACL inspection rejects untrusted path mutation rights', () => {
+  const listing = 'drwx------@ 2 501 20 64 Jan 1 00:00 /Users/example/target\n'
+    + ' 0: user:502 allow search,add_file,delete_child inherited\n';
+  assert.throws(() => assertDarwinAclSafe(listing, 501n), /parent ACL lets another user change it/);
+});
+
+test('Darwin ACL inspection preserves protective and trusted entries', () => {
+  const listing = 'drwx------+ 2 501 20 64 Jan 1 00:00 /Users/example\n'
+    + ' 0: group:everyone deny delete\n'
+    + ' 1: user:501 allow search,add_file,add_subdirectory,delete_child\n'
+    + ' 2: group:everyone allow read,readattr,readsecurity\n';
+  assert.doesNotThrow(() => assertDarwinAclSafe(listing, 501n));
+});
+
+test('Darwin ACL inspection fails closed on unknown ACL output', () => {
+  const listing = 'drwx------+ 2 501 20 64 Jan 1 00:00 /Users/example\nunknown ACL format\n';
+  assert.throws(() => assertDarwinAclSafe(listing, 501n), /parent ACL could not be verified/);
 });
